@@ -1,0 +1,38 @@
+From 575c12a1c599250cd5131cf3bb1506ceb7dd0341 Mon Sep 17 00:00:00 2001
+From: jarojarojaro-jaro <jarojarojaro-jaro@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 14:06:54 +0000
+Subject: [PATCH 06/14] Add AMD_ENGINE_DRAFT_VOCAB env switch for custom 40K
+ draft shortlist (K-285)
+
+---
+ crates/engine/src/spec.rs | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/crates/engine/src/spec.rs b/crates/engine/src/spec.rs
+index ceb733e..ab21126 100644
+--- a/crates/engine/src/spec.rs
++++ b/crates/engine/src/spec.rs
+@@ -50,9 +50,18 @@ static DRAFT_VOCAB: &[u8] = include_bytes!("../../../data/draft_vocab.u32");
+ /// frequent tokens. Give it to [`Decoder::set_shortlist`].
+ pub fn draft_vocab(special: &[u32], n: usize) -> Vec<u32> {
+     let mut v: Vec<u32> = special.iter().copied().filter(|&t| t < N_VOCAB).collect();
++    let owned = std::env::var("AMD_ENGINE_DRAFT_VOCAB")
++        .ok()
++        .filter(|s| !s.is_empty())
++        .map(|path| {
++            let b = std::fs::read(&path)
++                .unwrap_or_else(|e| panic!("AMD_ENGINE_DRAFT_VOCAB={path}: {e}"));
++            eprintln!("engine: draft_vocab override {path} ({} ids)", b.len() / 4);
++            b
++        });
++    let raw: &[u8] = owned.as_deref().unwrap_or(DRAFT_VOCAB);
+     v.extend(
+-        DRAFT_VOCAB
+-            .chunks_exact(4)
++        raw.chunks_exact(4)
+             .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+             .take(n),
+     );
+-- 
+2.43.0
+

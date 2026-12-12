@@ -1,0 +1,326 @@
+From 622658e9eea3e84964b7eaf783dcdd80ef344113 Mon Sep 17 00:00:00 2001
+From: jarojarojaro-jaro <jarojarojaro-jaro@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 14:41:47 +0000
+Subject: [PATCH 12/14] Add AMD_ENGINE_MVR_IQ_FUSED_GU=1 (fused MoE
+ gate+up+swiglu single dispatch for SC117 IQ layers)
+
+---
+ crates/engine/src/matvec.rs      | 86 ++++++++++++++++++++++++++++++++
+ crates/engine/src/moe.rs         | 32 +++++++++---
+ kernels/inc/mvr_iq_2048_gu.glsl  | 75 ++++++++++++++++++++++++++++
+ kernels/mvr_iq2_s_2048_gu.comp   |  7 +++
+ kernels/mvr_iq2_xs_2048_gu.comp  |  7 +++
+ kernels/mvr_iq2_xxs_2048_gu.comp |  7 +++
+ kernels/mvr_iq3_s_2048_gu.comp   |  7 +++
+ kernels/mvr_iq3_xxs_2048_gu.comp |  7 +++
+ 8 files changed, 222 insertions(+), 6 deletions(-)
+ create mode 100644 kernels/inc/mvr_iq_2048_gu.glsl
+ create mode 100644 kernels/mvr_iq2_s_2048_gu.comp
+ create mode 100644 kernels/mvr_iq2_xs_2048_gu.comp
+ create mode 100644 kernels/mvr_iq2_xxs_2048_gu.comp
+ create mode 100644 kernels/mvr_iq3_s_2048_gu.comp
+ create mode 100644 kernels/mvr_iq3_xxs_2048_gu.comp
+
+diff --git a/crates/engine/src/matvec.rs b/crates/engine/src/matvec.rs
+index c2b7b22..1b4faa9 100644
+--- a/crates/engine/src/matvec.rs
++++ b/crates/engine/src/matvec.rs
+@@ -47,6 +47,27 @@ pub struct MvArgs {
+ }
+ unsafe impl Args for MvArgs {}
+ 
++/// Push-constant block of `mvr_iq_2048_gu.glsl` (88 bytes).
++#[repr(C)]
++#[derive(Clone, Copy, Debug)]
++pub struct MvGuArgs {
++    pub w_gate: u64,
++    pub w_up: u64,
++    pub x: u64,
++    pub y: u64,
++    pub row_bytes: u32,
++    pub rows: u32,
++    pub x_div: u32,
++    pub pad: u32,
++    pub ids: u64,
++    pub w_gate_stride: u64,
++    pub w_up_stride: u64,
++    pub x_stride: u32,
++    pub y_stride: u32,
++    pub lut: u64,
++}
++unsafe impl Args for MvGuArgs {}
++
+ pub const TYPES: [GgmlType; 13] = [
+     GgmlType::F32,
+     GgmlType::BF16,
+@@ -427,6 +448,71 @@ impl MatVec {
+         r.dispatch(kern, [rows.div_ceil(rpw), bt.slots, 1], &args);
+     }
+ 
++    pub fn fused_gu_enabled() -> bool {
++        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        *ON.get_or_init(|| std::env::var("AMD_ENGINE_MVR_IQ_FUSED_GU").as_deref() == Ok("1"))
++    }
++
++    /// Fused MoE gate + up + swiglu for K=2048 SC117 IQ routed experts (opt-in `AMD_ENGINE_MVR_IQ_FUSED_GU=1`).
++    /// Returns true if recorded, false to fall back to separate gate, up, swiglu.
++    #[allow(clippy::too_many_arguments)]
++    pub fn record_mvr_iq_gu(
++        &self,
++        r: &mut Recorder<'_>,
++        ty: GgmlType,
++        w_gate: u64,
++        w_up: u64,
++        w_gate_stride: u64,
++        w_up_stride: u64,
++        rows: u32,
++        x: u64,
++        y: u64,
++        bt: &Batch,
++    ) -> bool {
++        if !Self::fused_gu_enabled() || !self.rows_kernels || self.shapes.dedup || rows < 64 {
++            return false;
++        }
++        let (name, spv): (&'static str, &'static [u8]) = match ty {
++            GgmlType::IQ3_S => ("mvr_iq3_s_2048_gu", kernels::MVR_IQ3_S_2048_GU),
++            GgmlType::IQ3_XXS => ("mvr_iq3_xxs_2048_gu", kernels::MVR_IQ3_XXS_2048_GU),
++            GgmlType::IQ2_S => ("mvr_iq2_s_2048_gu", kernels::MVR_IQ2_S_2048_GU),
++            GgmlType::IQ2_XS => ("mvr_iq2_xs_2048_gu", kernels::MVR_IQ2_XS_2048_GU),
++            GgmlType::IQ2_XXS => ("mvr_iq2_xxs_2048_gu", kernels::MVR_IQ2_XXS_2048_GU),
++            _ => return false,
++        };
++        let width = if bt.ids != 0 { bt.slots / 8 } else { bt.cols };
++        let wave = self.shapes.wave4.filter(|_| width == 4).unwrap_or(self.shapes.wave);
++        let rpg = self.shapes.mvr_iq_rpg[0];
++        let key: Variant = (ty, 1, rpg, true, 1, wave, 99);
++        let mut ks = self.kernels.borrow_mut();
++        let idx = match ks.iter().position(|e| e.0 == key) {
++            Some(i) => i,
++            None => {
++                let k = r.gpu().kernel(name, spv, wave, &[]).expect("mvr_iq_gu pipeline");
++                ks.push((key, k));
++                ks.len() - 1
++            }
++        };
++        let args = MvGuArgs {
++            w_gate,
++            w_up,
++            x,
++            y,
++            row_bytes: ty.row_bytes(2048) as u32,
++            rows,
++            x_div: bt.x_div,
++            pad: 0,
++            ids: bt.ids,
++            w_gate_stride,
++            w_up_stride,
++            x_stride: bt.x_stride,
++            y_stride: bt.y_stride,
++            lut: self.iq_lut.addr,
++        };
++        r.dispatch(&ks[idx].1, [rows.div_ceil(rpg), bt.slots, 1], &args);
++        true
++    }
++
+     pub fn destroy(self, gpu: &Gpu) {
+         for (_, k) in self.kernels.into_inner() {
+             gpu.destroy_kernel(k);
+diff --git a/crates/engine/src/moe.rs b/crates/engine/src/moe.rs
+index 2c481a4..ec75faa 100644
+--- a/crates/engine/src/moe.rs
++++ b/crates/engine/src/moe.rs
+@@ -286,19 +286,39 @@ impl MoeKernels {
+             x_div: N_USED,
+             ..Batch::ONE
+         };
++        let mut fused_gu = false;
+         if routed {
+-            mv.record_batch(r, w.gate.ty, w.gate.addr, 2048, FF, x, s.g, &gu(&w.gate));
+-            mv.record_batch(r, w.up.ty, w.up.addr, 2048, FF, x, s.u, &gu(&w.up));
++            if w.gate.ty == w.up.ty
++                && mv.record_mvr_iq_gu(
++                    r,
++                    w.gate.ty,
++                    w.gate.addr,
++                    w.up.addr,
++                    w.gate.stride,
++                    w.up.stride,
++                    FF,
++                    x,
++                    s.h,
++                    &gu(&w.gate),
++                )
++            {
++                fused_gu = true;
++            } else {
++                mv.record_batch(r, w.gate.ty, w.gate.addr, 2048, FF, x, s.g, &gu(&w.gate));
++                mv.record_batch(r, w.up.ty, w.up.addr, 2048, FF, x, s.u, &gu(&w.up));
++            }
+         }
+         if shared {
+             one(r, &w.sh_down, FF as u64, 2048, s.sh, s.sy);
+         }
+         r.barrier();
+-        // 4. routed activation
+-        if routed {
+-            self.swiglu(r, s.g, s.u, s.h, cols * N_USED * FF);
++        // 4. routed activation (skipped when fused into gate+up)
++        if !fused_gu {
++            if routed {
++                self.swiglu(r, s.g, s.u, s.h, cols * N_USED * FF);
++            }
++            r.barrier();
+         }
+-        r.barrier();
+         // 5. routed down
+         if routed {
+             mv.record_batch(
+diff --git a/kernels/inc/mvr_iq_2048_gu.glsl b/kernels/inc/mvr_iq_2048_gu.glsl
+new file mode 100644
+index 0000000..d962c32
+--- /dev/null
++++ b/kernels/inc/mvr_iq_2048_gu.glsl
+@@ -0,0 +1,75 @@
++// Fused MoE gate + up + swiglu rows-walking kernel for K = 2048 (AMD_ENGINE_MVR_IQ_FUSED_GU=1, opt-in).
++// Loads iq_lds and activations xr[8] ONCE, overlaps gate+up W16 loads, writes silu(gate)*up directly to s.h.
++#include "common.glsl"
++#include "iq_lut.glsl"
++#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
++#extension GL_KHR_shader_subgroup_shuffle : require
++#define ITER_MAX 32u
++layout(local_size_x = 256) in;
++layout(push_constant, scalar) uniform P {
++    uint64_t w_gate;
++    uint64_t w_up;
++    uint64_t x;
++    uint64_t y;
++    uint row_bytes;
++    uint rows;
++    uint x_div;
++    uint pad;
++    uint64_t ids;
++    uint64_t w_gate_stride;
++    uint64_t w_up_stride;
++    uint x_stride;
++    uint y_stride;
++    uint64_t lut;
++} p;
++layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer XV4 { vec4 v[]; };
++shared float pwg[ITER_MAX * 8];
++shared float pwu[ITER_MAX * 8];
++shared uint iq_lds[IQ_LUT_WORDS];
++#include "mvr_iq_fast_common.glsl"
++
++void main() {
++    uint t = gl_LocalInvocationIndex;
++    W32 lsrc = W32(p.lut + IQ_LUT_OFF);
++    for (uint i = t; i < IQ_LUT_WORDS; i += 256u) iq_lds[i] = lsrc.v[i];
++
++    uint bslot = gl_WorkGroupID.y;
++    uint e = p.ids != 0ul ? U32Buf(p.ids).v[bslot] : bslot;
++    uint sbk = t & 63u, stream = t >> 6, wave = t >> 5;
++    vec4 xr[8];
++    uint64_t xa = p.x + uint64_t(4u * (bslot / max(p.x_div, 1u)) * p.x_stride);
++    [[unroll]] for (uint g = 0u; g < 8u; g++) xr[g] = XV4(xa).v[8u * sbk + g];
++
++    barrier();
++
++    uint rpg = (p.rows + gl_NumWorkGroups.x - 1u) / gl_NumWorkGroups.x;
++    uint r0 = gl_WorkGroupID.x * rpg, rend = min(p.rows, r0 + rpg);
++    uint iters = (rpg + 3u) / 4u;
++    uint sb = sbk >> 3, is = sbk & 7u;
++    uint64_t wag = p.w_gate + uint64_t(e) * p.w_gate_stride + uint64_t(IQ_BLK_BYTES * sb);
++    uint64_t wau = p.w_up   + uint64_t(e) * p.w_up_stride   + uint64_t(IQ_BLK_BYTES * sb);
++
++    for (uint i = 0u; i < iters; i++) {
++        uint row = r0 + stream + 4u * i;
++        uint rc = min(row, p.rows - 1u);
++        uint64_t roff = uint64_t(rc) * uint64_t(p.row_bytes);
++        IqRaw rg = iq_load_sub32(wag + roff, is);
++        IqRaw ru = iq_load_sub32(wau + roff, is);
++
++        float vg = row < rend ? iq_eval_sub32(rg, is, xr) : 0.0;
++        for (uint o = 16u; o > 0u; o >>= 1u) vg += subgroupShuffleXor(vg, o);
++        if ((t & 31u) == 0u) pwg[i * 8u + wave] = vg;
++
++        float vu = row < rend ? iq_eval_sub32(ru, is, xr) : 0.0;
++        for (uint o = 16u; o > 0u; o >>= 1u) vu += subgroupShuffleXor(vu, o);
++        if ((t & 31u) == 0u) pwu[i * 8u + wave] = vu;
++    }
++    barrier();
++    uint row = r0 + t;
++    if (row < rend) {
++        uint off = (t / 4u) * 8u + 2u * (t & 3u);
++        float g = pwg[off] + pwg[off + 1u];
++        float u = pwu[off] + pwu[off + 1u];
++        F32Buf(p.y).v[bslot * p.y_stride + row] = g / (1.0 + exp(-g)) * u;
++    }
++}
+diff --git a/kernels/mvr_iq2_s_2048_gu.comp b/kernels/mvr_iq2_s_2048_gu.comp
+new file mode 100644
+index 0000000..0aadcb7
+--- /dev/null
++++ b/kernels/mvr_iq2_s_2048_gu.comp
+@@ -0,0 +1,7 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++#define IQ_KIND 3
++#define IQ_BLK_BYTES 82u
++#define IQ_LUT_OFF IQ2S_GRID_OFFSET
++#define IQ_LUT_WORDS 2048u
++#include "mvr_iq_2048_gu.glsl"
+diff --git a/kernels/mvr_iq2_xs_2048_gu.comp b/kernels/mvr_iq2_xs_2048_gu.comp
+new file mode 100644
+index 0000000..deb3d51
+--- /dev/null
++++ b/kernels/mvr_iq2_xs_2048_gu.comp
+@@ -0,0 +1,7 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++#define IQ_KIND 4
++#define IQ_BLK_BYTES 74u
++#define IQ_LUT_OFF IQ2XS_GRID_OFFSET
++#define IQ_LUT_WORDS 1024u
++#include "mvr_iq_2048_gu.glsl"
+diff --git a/kernels/mvr_iq2_xxs_2048_gu.comp b/kernels/mvr_iq2_xxs_2048_gu.comp
+new file mode 100644
+index 0000000..1f307f7
+--- /dev/null
++++ b/kernels/mvr_iq2_xxs_2048_gu.comp
+@@ -0,0 +1,7 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++#define IQ_KIND 5
++#define IQ_BLK_BYTES 66u
++#define IQ_LUT_OFF IQ2XXS_GRID_OFFSET
++#define IQ_LUT_WORDS 512u
++#include "mvr_iq_2048_gu.glsl"
+diff --git a/kernels/mvr_iq3_s_2048_gu.comp b/kernels/mvr_iq3_s_2048_gu.comp
+new file mode 100644
+index 0000000..b123394
+--- /dev/null
++++ b/kernels/mvr_iq3_s_2048_gu.comp
+@@ -0,0 +1,7 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++#define IQ_KIND 1
++#define IQ_BLK_BYTES 110u
++#define IQ_LUT_OFF IQ3S_GRID_OFFSET
++#define IQ_LUT_WORDS 512u
++#include "mvr_iq_2048_gu.glsl"
+diff --git a/kernels/mvr_iq3_xxs_2048_gu.comp b/kernels/mvr_iq3_xxs_2048_gu.comp
+new file mode 100644
+index 0000000..a768948
+--- /dev/null
++++ b/kernels/mvr_iq3_xxs_2048_gu.comp
+@@ -0,0 +1,7 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++#define IQ_KIND 2
++#define IQ_BLK_BYTES 98u
++#define IQ_LUT_OFF IQ3XXS_GRID_OFFSET
++#define IQ_LUT_WORDS 256u
++#include "mvr_iq_2048_gu.glsl"
+-- 
+2.43.0
+

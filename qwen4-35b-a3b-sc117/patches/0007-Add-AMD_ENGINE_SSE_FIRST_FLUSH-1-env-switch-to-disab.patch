@@ -1,0 +1,54 @@
+From 44eb6ca28cd04f9b1ec134bfcff53d650b07138e Mon Sep 17 00:00:00 2001
+From: jarojarojaro-jaro <jarojarojaro-jaro@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 14:07:24 +0000
+Subject: [PATCH 07/14] Add AMD_ENGINE_SSE_FIRST_FLUSH=1 env switch to disable
+ 64-byte initial SSE merge
+
+---
+ crates/server/src/api/chat.rs | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/crates/server/src/api/chat.rs b/crates/server/src/api/chat.rs
+index 09cff9c..46013e4 100644
+--- a/crates/server/src/api/chat.rs
++++ b/crates/server/src/api/chat.rs
+@@ -228,6 +228,7 @@ async fn chat_inner(app: Arc<App>, body: Bytes) -> Result<Response, ApiError> {
+         head: [Option<String>; 2],
+         id: String,
+         created: u64,
++        merge: usize,
+         _guard: CancelOnDrop,
+     }
+     impl St {
+@@ -249,7 +250,7 @@ async fn chat_inner(app: Arc<App>, body: Bytes) -> Result<Response, ApiError> {
+             let s = match self.head[i].take() {
+                 Some(mut h) => {
+                     h.push_str(s);
+-                    if !flush && h.len() < MERGE {
++                    if !flush && h.len() < self.merge {
+                         self.head[i] = Some(h);
+                         return;
+                     }
+@@ -263,6 +264,11 @@ async fn chat_inner(app: Arc<App>, body: Bytes) -> Result<Response, ApiError> {
+         }
+     }
+     const MERGE: usize = 64;
++    let merge = if std::env::var("AMD_ENGINE_SSE_FIRST_FLUSH").as_deref() == Ok("1") {
++        0
++    } else {
++        MERGE
++    };
+     let st = St {
+         rx,
+         first,
+@@ -273,6 +279,7 @@ async fn chat_inner(app: Arc<App>, body: Bytes) -> Result<Response, ApiError> {
+         head: [Some(String::new()), Some(String::new())],
+         id,
+         created,
++        merge,
+         _guard: guard,
+     };
+     let events = stream::unfold(st, |mut st| async move {
+-- 
+2.43.0
+

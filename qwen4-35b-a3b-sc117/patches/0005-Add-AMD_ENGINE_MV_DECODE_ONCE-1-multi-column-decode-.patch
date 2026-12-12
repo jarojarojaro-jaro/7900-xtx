@@ -1,0 +1,254 @@
+From ae6ead55e0eaa286d7a890eaff2e8564a0ed96c2 Mon Sep 17 00:00:00 2001
+From: jarojarojaro-jaro <jarojarojaro-jaro@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 14:06:54 +0000
+Subject: [PATCH 05/14] Add AMD_ENGINE_MV_DECODE_ONCE=1 multi-column
+ decode-once for Q6_K/Q4_K/Q5_K/IQ4_XS
+
+---
+ crates/engine/src/matvec.rs     | 14 +++++++++++--
+ kernels/inc/unit_iq4_xs_mc.glsl | 22 +++++++++++++++++++++
+ kernels/inc/unit_q4_k_mc.glsl   | 30 ++++++++++++++++++++++++++++
+ kernels/inc/unit_q5_k_mc.glsl   | 35 +++++++++++++++++++++++++++++++++
+ kernels/inc/unit_q6_k_mc.glsl   | 27 +++++++++++++++++++++++++
+ kernels/mv_iq4_xs_mc.comp       |  6 ++++++
+ kernels/mv_q4_k_mc.comp         |  6 ++++++
+ kernels/mv_q5_k_mc.comp         |  6 ++++++
+ kernels/mv_q6_k_mc.comp         |  6 ++++++
+ 9 files changed, 150 insertions(+), 2 deletions(-)
+ create mode 100644 kernels/inc/unit_iq4_xs_mc.glsl
+ create mode 100644 kernels/inc/unit_q4_k_mc.glsl
+ create mode 100644 kernels/inc/unit_q5_k_mc.glsl
+ create mode 100644 kernels/inc/unit_q6_k_mc.glsl
+ create mode 100644 kernels/mv_iq4_xs_mc.comp
+ create mode 100644 kernels/mv_q4_k_mc.comp
+ create mode 100644 kernels/mv_q5_k_mc.comp
+ create mode 100644 kernels/mv_q6_k_mc.comp
+
+diff --git a/crates/engine/src/matvec.rs b/crates/engine/src/matvec.rs
+index ae22ea4..c2b7b22 100644
+--- a/crates/engine/src/matvec.rs
++++ b/crates/engine/src/matvec.rs
+@@ -206,14 +206,24 @@ impl MatVec {
+         })
+     }
+ 
+-    fn spirv(ty: GgmlType) -> (&'static str, &'static [u8]) {
++    fn decode_once_enabled() -> bool {
++        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        *ON.get_or_init(|| std::env::var("AMD_ENGINE_MV_DECODE_ONCE").as_deref() == Ok("1"))
++    }
++
++    fn spirv(ty: GgmlType, cols: u32) -> (&'static str, &'static [u8]) {
++        let mc = cols > 1 && Self::decode_once_enabled();
+         match ty {
+             GgmlType::F32 => ("mv_f32", kernels::MV_F32),
+             GgmlType::BF16 => ("mv_bf16", kernels::MV_BF16),
+             GgmlType::Q8_0 => ("mv_q8_0", kernels::MV_Q8_0),
++            GgmlType::Q4_K if mc => ("mv_q4_k_mc", kernels::MV_Q4_K_MC),
+             GgmlType::Q4_K => ("mv_q4_k", kernels::MV_Q4_K),
++            GgmlType::Q5_K if mc => ("mv_q5_k_mc", kernels::MV_Q5_K_MC),
+             GgmlType::Q5_K => ("mv_q5_k", kernels::MV_Q5_K),
++            GgmlType::Q6_K if mc => ("mv_q6_k_mc", kernels::MV_Q6_K_MC),
+             GgmlType::Q6_K => ("mv_q6_k", kernels::MV_Q6_K),
++            GgmlType::IQ4_XS if mc => ("mv_iq4_xs_mc", kernels::MV_IQ4_XS_MC),
+             GgmlType::IQ4_XS => ("mv_iq4_xs", kernels::MV_IQ4_XS),
+             GgmlType::IQ3_S => ("mv_iq3_s", kernels::MV_IQ3_S),
+             GgmlType::IQ3_XXS => ("mv_iq3_xxs", kernels::MV_IQ3_XXS),
+@@ -387,7 +397,7 @@ impl MatVec {
+         let idx = match ks.iter().position(|e| e.0 == key) {
+             Some(i) => i,
+             None => {
+-                let (name, spv) = Self::spirv(ty);
++                let (name, spv) = Self::spirv(ty, bt.cols);
+                 let k = r
+                     .gpu()
+                     .kernel(name, spv, sh.wave, &[lpr, wg, unroll as u32, bt.cols, vlpr])
+diff --git a/kernels/inc/unit_iq4_xs_mc.glsl b/kernels/inc/unit_iq4_xs_mc.glsl
+new file mode 100644
+index 0000000..bf2d06f
+--- /dev/null
++++ b/kernels/inc/unit_iq4_xs_mc.glsl
+@@ -0,0 +1,22 @@
++// IQ4_XS multi-column decode-once unit decoder (bit-identical per column to unit_iq4_xs.glsl).
++#include "wbuf.glsl"
++const float KV[16] = float[16](-127., -104., -83., -65., -49., -35., -22., -10., 1., 13., 25., 38., 53., 69., 89., 113.);
++void unit_dots(uint64_t ra, uint u) {
++    uint sb = u >> 4, t = u & 15u, ib = t >> 1, j0 = (t & 1u) * 8u;
++    W32 w = W32(ra + uint64_t(136u * sb));
++    uint h = w.v[0], sl = w.v[1];
++    uint qi = (8u + 16u * ib + j0) >> 2;
++    uint qa = w.v[qi], qb = w.v[qi + 1u];
++    uint ls = ((sl >> (8u * (ib >> 1) + 4u * (ib & 1u))) & 15u) | (((h >> (16u + 2u * ib)) & 3u) << 4);
++    float dl = unpackHalf2x16(h).x * float(int(ls) - 32);
++    uint e0 = (256u * sb + 32u * ib + j0) >> 2;
++    vec4 lo0, lo1, hi0, hi1;
++    [[unroll]] for (uint i = 0u; i < 4u; i++) {
++        lo0[i] = KV[(qa >> (8u * i)) & 15u];
++        lo1[i] = KV[(qb >> (8u * i)) & 15u];
++        hi0[i] = KV[(qa >> (8u * i + 4u)) & 15u];
++        hi1[i] = KV[(qb >> (8u * i + 4u)) & 15u];
++    }
++    [[unroll]] for (uint c = 0u; c < NCOL; c++)
++        ud[c] = dl * (dot(lo0, x4c(c, e0)) + dot(lo1, x4c(c, e0 + 1u)) + dot(hi0, x4c(c, e0 + 4u)) + dot(hi1, x4c(c, e0 + 5u)));
++}
+diff --git a/kernels/inc/unit_q4_k_mc.glsl b/kernels/inc/unit_q4_k_mc.glsl
+new file mode 100644
+index 0000000..a53ad94
+--- /dev/null
++++ b/kernels/inc/unit_q4_k_mc.glsl
+@@ -0,0 +1,30 @@
++// Q4_K multi-column decode-once unit decoder (bit-identical per column to unit_q4_k.glsl).
++#include "wbuf.glsl"
++#include "kquant.glsl"
++void unit_dots(uint64_t ra, uint u) {
++    uint sb = u >> 2, P = u & 3u;
++    W128 w = W128(ra + uint64_t(144u * sb));
++    uvec4 h = w.v[0], q0 = w.v[1u + 2u * P], q1 = w.v[2u + 2u * P];
++    vec2 dm = unpackHalf2x16(h.x);
++    uint sc[3] = uint[3](h.y, h.z, h.w);
++    uint qd[8] = uint[8](q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w);
++    uvec2 sm1 = scale_min_k4(2u * P, sc), sm2 = scale_min_k4(2u * P + 1u, sc);
++    uint e0 = (256u * sb + 64u * P) >> 2;
++    float s1[NCOL], s2[NCOL], x1[NCOL], x2[NCOL];
++    [[unroll]] for (uint c = 0u; c < NCOL; c++) { s1[c] = 0.0; s2[c] = 0.0; x1[c] = 0.0; x2[c] = 0.0; }
++    [[unroll]] for (uint i = 0u; i < 8u; i++) {
++        uint q = qd[i];
++        vec4 lo = vec4(q & 15u, (q >> 8) & 15u, (q >> 16) & 15u, (q >> 24) & 15u);
++        vec4 hi = vec4((q >> 4) & 15u, (q >> 12) & 15u, (q >> 20) & 15u, (q >> 28) & 15u);
++        [[unroll]] for (uint c = 0u; c < NCOL; c++) {
++            vec4 xl = x4c(c, e0 + i), xh = x4c(c, e0 + 8u + i);
++            s1[c] += dot(lo, xl);
++            s2[c] += dot(hi, xh);
++            x1[c] += dot(vec4(1.0), xl);
++            x2[c] += dot(vec4(1.0), xh);
++        }
++    }
++    float fsm1x = float(sm1.x), fsm2x = float(sm2.x), fsm1y = float(sm1.y), fsm2y = float(sm2.y);
++    [[unroll]] for (uint c = 0u; c < NCOL; c++)
++        ud[c] = dm.x * (fsm1x * s1[c] + fsm2x * s2[c]) - dm.y * (fsm1y * x1[c] + fsm2y * x2[c]);
++}
+diff --git a/kernels/inc/unit_q5_k_mc.glsl b/kernels/inc/unit_q5_k_mc.glsl
+new file mode 100644
+index 0000000..584dfaf
+--- /dev/null
++++ b/kernels/inc/unit_q5_k_mc.glsl
+@@ -0,0 +1,35 @@
++// Q5_K multi-column decode-once unit decoder (bit-identical per column to unit_q5_k.glsl).
++#include "wbuf.glsl"
++#include "kquant.glsl"
++void unit_dots(uint64_t ra, uint u) {
++    uint sb = u >> 2, P = u & 3u;
++    W128 w = W128(ra + uint64_t(176u * sb));
++    uvec4 h = w.v[0];
++    vec2 dm = unpackHalf2x16(h.x);
++    uint sc[3] = uint[3](h.y, h.z, h.w);
++    uvec4 qh0 = w.v[1], qh1 = w.v[2], q0 = w.v[3u + 2u * P], q1 = w.v[4u + 2u * P];
++    uint qd[8] = uint[8](q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w);
++    uint hd[8] = uint[8](qh0.x, qh0.y, qh0.z, qh0.w, qh1.x, qh1.y, qh1.z, qh1.w);
++    uvec2 sm1 = scale_min_k4(2u * P, sc), sm2 = scale_min_k4(2u * P + 1u, sc);
++    uint e0 = (256u * sb + 64u * P) >> 2;
++    uint bl = 2u * P, bh = 2u * P + 1u;
++    float s1[NCOL], s2[NCOL], x1[NCOL], x2[NCOL];
++    [[unroll]] for (uint c = 0u; c < NCOL; c++) { s1[c] = 0.0; s2[c] = 0.0; x1[c] = 0.0; x2[c] = 0.0; }
++    [[unroll]] for (uint i = 0u; i < 8u; i++) {
++        vec4 lo, hi;
++        [[unroll]] for (uint b = 0u; b < 4u; b++) {
++            lo[b] = float(((qd[i] >> (8u * b)) & 15u) | (((hd[i] >> (8u * b + bl)) & 1u) << 4));
++            hi[b] = float(((qd[i] >> (8u * b + 4u)) & 15u) | (((hd[i] >> (8u * b + bh)) & 1u) << 4));
++        }
++        [[unroll]] for (uint c = 0u; c < NCOL; c++) {
++            vec4 xl = x4c(c, e0 + i), xh = x4c(c, e0 + 8u + i);
++            s1[c] += dot(lo, xl);
++            s2[c] += dot(hi, xh);
++            x1[c] += dot(vec4(1.0), xl);
++            x2[c] += dot(vec4(1.0), xh);
++        }
++    }
++    float fsm1x = float(sm1.x), fsm2x = float(sm2.x), fsm1y = float(sm1.y), fsm2y = float(sm2.y);
++    [[unroll]] for (uint c = 0u; c < NCOL; c++)
++        ud[c] = dm.x * (fsm1x * s1[c] + fsm2x * s2[c]) - dm.y * (fsm1y * x1[c] + fsm2y * x2[c]);
++}
+diff --git a/kernels/inc/unit_q6_k_mc.glsl b/kernels/inc/unit_q6_k_mc.glsl
+new file mode 100644
+index 0000000..8890ac7
+--- /dev/null
++++ b/kernels/inc/unit_q6_k_mc.glsl
+@@ -0,0 +1,27 @@
++// Q6_K multi-column decode-once unit decoder (bit-identical per column to unit_q6_k.glsl).
++#include "wbuf.glsl"
++uint ld4(W16 w, uint byte) { return uint(w.v[byte >> 1]) | (uint(w.v[(byte >> 1) + 1u]) << 16); }
++void unit_dots(uint64_t ra, uint u) {
++    uint sb = u >> 4, t = u & 15u, n = t >> 3, l0 = (t & 7u) * 4u;
++    W16 w = W16(ra + uint64_t(210u * sb));
++    uint qa = ld4(w, 64u * n + l0), qb = ld4(w, 64u * n + 32u + l0), qh = ld4(w, 128u + 32u * n + l0);
++    uint is = l0 >> 4;
++    uint s01 = ld4(w, 192u + 8u * n), s23 = ld4(w, 196u + 8u * n);
++    uint scw[2] = uint[2](s01, s23);
++    float d = unpackHalf2x16(uint(w.v[104])).x;
++    uint e0 = (256u * sb + 128u * n + l0) >> 2;
++    float r[NCOL];
++    [[unroll]] for (uint c = 0u; c < NCOL; c++) r[c] = 0.0;
++    [[unroll]] for (uint k = 0u; k < 4u; k++) {
++        uint sidx = is + 2u * k;
++        float s = float(bitfieldExtract(int(scw[sidx >> 2]), int(8u * (sidx & 3u)), 8));
++        uint ql = (k & 1u) == 0u ? qa : qb;
++        uint sh = (k >> 1) * 4u;
++        vec4 q;
++        [[unroll]] for (uint i = 0u; i < 4u; i++)
++            q[i] = float(int(((ql >> (8u * i + sh)) & 15u) | (((qh >> (8u * i + 2u * k)) & 3u) << 4)) - 32);
++        [[unroll]] for (uint c = 0u; c < NCOL; c++)
++            r[c] += s * dot(q, x4c(c, e0 + 8u * k));
++    }
++    [[unroll]] for (uint c = 0u; c < NCOL; c++) ud[c] = d * r[c];
++}
+diff --git a/kernels/mv_iq4_xs_mc.comp b/kernels/mv_iq4_xs_mc.comp
+new file mode 100644
+index 0000000..f4aa66a
+--- /dev/null
++++ b/kernels/mv_iq4_xs_mc.comp
+@@ -0,0 +1,6 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++// Mat-vec skeleton with multi-column decode-once unit decoder (iq4_xs), gated by AMD_ENGINE_MV_DECODE_ONCE=1.
++#include "common.glsl"
++#include "matvec.glsl"
++#include "unit_iq4_xs_mc.glsl"
+diff --git a/kernels/mv_q4_k_mc.comp b/kernels/mv_q4_k_mc.comp
+new file mode 100644
+index 0000000..8b7c678
+--- /dev/null
++++ b/kernels/mv_q4_k_mc.comp
+@@ -0,0 +1,6 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++// Mat-vec skeleton with multi-column decode-once unit decoder (q4_k), gated by AMD_ENGINE_MV_DECODE_ONCE=1.
++#include "common.glsl"
++#include "matvec.glsl"
++#include "unit_q4_k_mc.glsl"
+diff --git a/kernels/mv_q5_k_mc.comp b/kernels/mv_q5_k_mc.comp
+new file mode 100644
+index 0000000..d2f62f6
+--- /dev/null
++++ b/kernels/mv_q5_k_mc.comp
+@@ -0,0 +1,6 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++// Mat-vec skeleton with multi-column decode-once unit decoder (q5_k), gated by AMD_ENGINE_MV_DECODE_ONCE=1.
++#include "common.glsl"
++#include "matvec.glsl"
++#include "unit_q5_k_mc.glsl"
+diff --git a/kernels/mv_q6_k_mc.comp b/kernels/mv_q6_k_mc.comp
+new file mode 100644
+index 0000000..6afe437
+--- /dev/null
++++ b/kernels/mv_q6_k_mc.comp
+@@ -0,0 +1,6 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++// Mat-vec skeleton with multi-column decode-once unit decoder (q6_k), gated by AMD_ENGINE_MV_DECODE_ONCE=1.
++#include "common.glsl"
++#include "matvec.glsl"
++#include "unit_q6_k_mc.glsl"
+-- 
+2.43.0
+

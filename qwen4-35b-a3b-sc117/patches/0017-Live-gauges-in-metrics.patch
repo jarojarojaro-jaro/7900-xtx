@@ -1,0 +1,202 @@
+From c757ed7407f56090b207aed52f2f6b1a4e65eaa0 Mon Sep 17 00:00:00 2001
+From: Kernel <kernel@localhost>
+Date: Sat, 12 Dec 2026 01:02:33 +0100
+Subject: [PATCH] Live gauges in /metrics: running request, prompt, prefill
+ position, decoded tokens
+
+amd_engine_live_{running,task,prompt_tokens,prefill_start,prefill_pos,decoded}: the totals of /metrics only
+grow when a request ends, so a monitor saw nothing while an answer ran. The engine writes the prefill
+position (spec::LIVE_PREFILL_POS / _START), the chat sink the decoded tokens; Sink::started marks the
+request the worker takes up. Output unchanged (qbench md5 4/4 against S3).
+---
+ crates/engine/src/spec.rs          |  7 ++++++
+ crates/engine/src/spec/generate.rs |  4 ++++
+ crates/server/src/api.rs           |  6 +++++
+ crates/server/src/api/chat.rs      | 13 ++++++++++
+ crates/server/src/api/report.rs    | 38 +++++++++++++++++++++++++++++-
+ crates/server/src/engine_worker.rs |  1 +
+ crates/server/src/worker.rs        |  2 ++
+ 7 files changed, 70 insertions(+), 1 deletion(-)
+
+diff --git a/crates/engine/src/spec.rs b/crates/engine/src/spec.rs
+index 2e929fd..12754c0 100644
+--- a/crates/engine/src/spec.rs
++++ b/crates/engine/src/spec.rs
+@@ -17,8 +17,15 @@ use crate::sample::N_VOCAB;
+ use crate::sample::{Mt19937, SampleParams};
+ use gpu::Result;
+ use rayon::prelude::*;
++use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+ use std::time::Instant;
+ 
++/// Live position of the running prompt feed, for monitors (the server's /metrics): the prompt index the
++/// prefill loop has reached and the index it started from (the part a kept state already held).
++/// Written by [`generate_in`] only; nothing reads them inside the engine.
++pub static LIVE_PREFILL_POS: AtomicU64 = AtomicU64::new(0);
++pub static LIVE_PREFILL_START: AtomicU64 = AtomicU64::new(0);
++
+ mod chunks;
+ use chunks::{CHUNK_MIN, Chunks};
+ mod generate;
+diff --git a/crates/engine/src/spec/generate.rs b/crates/engine/src/spec/generate.rs
+index 8a99d9b..6663cfd 100644
+--- a/crates/engine/src/spec/generate.rs
++++ b/crates/engine/src/spec/generate.rs
+@@ -61,6 +61,8 @@ pub fn generate_in(
+     // the state committed and the MTP cache level with the sequence for the checkpoint below.
+     let mut pos = start;
+     let mut last_ck = start;
++    LIVE_PREFILL_START.store(start as u64, AtomicOrdering::Relaxed);
++    LIVE_PREFILL_POS.store(start as u64, AtomicOrdering::Relaxed);
+     let gather = |pos: usize, n: usize| -> Vec<f32> {
+         (pos..pos + n)
+             .into_par_iter()
+@@ -74,6 +76,7 @@ pub fn generate_in(
+             .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+     };
+     while pos < np - 1 {
++        LIVE_PREFILL_POS.store(pos as u64, AtomicOrdering::Relaxed);
+         if gone() {
+             // The decoder stands at pos; the next token is kept too (catch-up when parking).
+             plan.keep(sess, prompt, pos, spec, dec.prefill_ready(pos as u32));
+@@ -177,6 +180,7 @@ pub fn generate_in(
+         && std::env::var("AMD_ENGINE_ADAPT_MTP").as_deref() == Ok("1"))
+         .then(depth::DraftHistory::default);
+     st.prompt_s = t0.elapsed().as_secs_f64();
++    LIVE_PREFILL_POS.store(np as u64, AtomicOrdering::Relaxed);
+ 
+     // seq = every token with a known id; seq[pos0] = id_last is the next one the trunk decodes
+     let mut seq = prompt.to_vec();
+diff --git a/crates/server/src/api.rs b/crates/server/src/api.rs
+index 34cd099..22db2e8 100644
+--- a/crates/server/src/api.rs
++++ b/crates/server/src/api.rs
+@@ -63,6 +63,12 @@ pub struct Metrics {
+     pub predicted_us: AtomicU64,
+     pub drafted: AtomicU64,
+     pub accepted: AtomicU64,
++    /// The request the worker runs now (for monitors): 1 while it runs, its prompt length, the tokens
++    /// it produced so far, and a counter of started requests.
++    pub live_running: AtomicU64,
++    pub live_prompt: AtomicU64,
++    pub live_decoded: AtomicU64,
++    pub live_task: AtomicU64,
+ }
+ 
+ pub struct App {
+diff --git a/crates/server/src/api/chat.rs b/crates/server/src/api/chat.rs
+index d5bce8a..08d7b8e 100644
+--- a/crates/server/src/api/chat.rs
++++ b/crates/server/src/api/chat.rs
+@@ -21,7 +21,19 @@ struct ChatSink {
+ }
+ 
+ impl Sink for ChatSink {
++    fn started(&mut self, prompt: usize) {
++        let m = &self.app.metrics;
++        m.live_prompt.store(prompt as u64, Ordering::Relaxed);
++        m.live_decoded.store(0, Ordering::Relaxed);
++        m.live_task.fetch_add(1, Ordering::Relaxed);
++        m.live_running.store(1, Ordering::Relaxed);
++    }
++
+     fn tokens(&mut self, toks: &[u32]) -> bool {
++        self.app
++            .metrics
++            .live_decoded
++            .fetch_add(toks.len() as u64, Ordering::Relaxed);
+         let d = self.text.push(&self.app.bytes(toks));
+         if !d.is_empty() && self.tx.send(Msg::Delta(d)).is_err() {
+             return false;
+@@ -31,6 +43,7 @@ impl Sink for ChatSink {
+ 
+     fn finish(mut self: Box<Self>, result: Result<GenStats, Failure>) {
+         let m = &self.app.metrics;
++        m.live_running.store(0, Ordering::Relaxed);
+         m.pending.fetch_sub(1, Ordering::Relaxed);
+         match result {
+             Ok(stats) => {
+diff --git a/crates/server/src/api/report.rs b/crates/server/src/api/report.rs
+index fdf365c..7810d5f 100644
+--- a/crates/server/src/api/report.rs
++++ b/crates/server/src/api/report.rs
+@@ -138,7 +138,7 @@ pub(super) fn call_parts_json(id: &str, n: &mut usize, parts: Vec<CallPart>) ->
+ pub(super) async fn metrics(State(app): State<Arc<App>>) -> String {
+     let m = &app.metrics;
+     let g = |a: &AtomicU64| a.load(Ordering::Relaxed);
+-    let rows: [(&str, &str, &str, f64); 11] = [
++    let rows: [(&str, &str, &str, f64); 17] = [
+         (
+             "requests_total",
+             "counter",
+@@ -199,6 +199,42 @@ pub(super) async fn metrics(State(app): State<Arc<App>>) -> String {
+             "MTP drafts the trunk confirmed.",
+             g(&m.accepted) as f64,
+         ),
++        (
++            "live_running",
++            "gauge",
++            "1 while the worker runs a request.",
++            g(&m.live_running) as f64,
++        ),
++        (
++            "live_task",
++            "counter",
++            "Requests the worker has started.",
++            g(&m.live_task) as f64,
++        ),
++        (
++            "live_prompt_tokens",
++            "gauge",
++            "Prompt tokens of the running (or last) request.",
++            g(&m.live_prompt) as f64,
++        ),
++        (
++            "live_prefill_start",
++            "gauge",
++            "Prompt index the running prefill started from (kept state before it).",
++            engine::spec::LIVE_PREFILL_START.load(Ordering::Relaxed) as f64,
++        ),
++        (
++            "live_prefill_pos",
++            "gauge",
++            "Prompt index the running prefill has reached.",
++            engine::spec::LIVE_PREFILL_POS.load(Ordering::Relaxed) as f64,
++        ),
++        (
++            "live_decoded",
++            "gauge",
++            "Tokens the running (or last) request has produced.",
++            g(&m.live_decoded) as f64,
++        ),
+         (
+             "model_loaded",
+             "gauge",
+diff --git a/crates/server/src/engine_worker.rs b/crates/server/src/engine_worker.rs
+index de20395..e7ed5e3 100644
+--- a/crates/server/src/engine_worker.rs
++++ b/crates/server/src/engine_worker.rs
+@@ -285,6 +285,7 @@ fn serve(
+                 .map_or(0, |d| d.subsec_nanos() ^ d.as_secs() as u32)
+         });
+         let mut rng = Mt19937::new(seed);
++        sink.started(req.prompt.len());
+         let mut on_tokens = |t: &[u32]| sink.tokens(t);
+         // A cold request takes over the decoder. Older parked conversations
+         // still own their host buffers and can be resumed by later requests.
+diff --git a/crates/server/src/worker.rs b/crates/server/src/worker.rs
+index a1c87a8..d1050ca 100644
+--- a/crates/server/src/worker.rs
++++ b/crates/server/src/worker.rs
+@@ -117,6 +117,8 @@ pub enum Failure {
+ 
+ /// Receives one generation. Runs on the worker thread.
+ pub trait Sink: Send {
++    /// The worker takes up this request now (after any wait in the queue); `prompt` tokens.
++    fn started(&mut self, _prompt: usize) {}
+     /// The produced tokens as they are taken; `false` ends the generation.
+     fn tokens(&mut self, toks: &[u32]) -> bool;
+     fn finish(self: Box<Self>, result: Result<GenStats, Failure>);
+-- 
+2.53.0
+

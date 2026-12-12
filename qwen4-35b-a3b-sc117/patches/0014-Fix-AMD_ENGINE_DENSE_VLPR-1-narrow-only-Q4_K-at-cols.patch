@@ -1,0 +1,33 @@
+From e1b9537285681d1d1fbc1abdbf3b07c3c06d112b Mon Sep 17 00:00:00 2001
+From: jarojarojaro-jaro <jarojarojaro-jaro@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 14:56:26 +0000
+Subject: [PATCH 14/14] Fix AMD_ENGINE_DENSE_VLPR=1: narrow only Q4_K at
+ cols>=2 (avoid Q8_0 regression at cols<4)
+
+---
+ crates/engine/src/matvec/rows.rs | 6 +-----
+ 1 file changed, 1 insertion(+), 5 deletions(-)
+
+diff --git a/crates/engine/src/matvec/rows.rs b/crates/engine/src/matvec/rows.rs
+index 6593310..2ce50e9 100644
+--- a/crates/engine/src/matvec/rows.rs
++++ b/crates/engine/src/matvec/rows.rs
+@@ -80,14 +80,10 @@ const NARROW: [Option<Rule>; 8] = [
+ ];
+ 
+ const NARROW_SC117: [Option<Rule>; 8] = [
+-    q8_rule(2048, 8192, 4, 256),
+-    q8_rule(2048, 512, 8, 64),
+-    q8_rule(512, 2048, 4, 256),
+     Some(Rule { ty: GgmlType::Q4_K, k: 2048, rows: 12288, lpr: 16, wg: 256 }),
+     Some(Rule { ty: GgmlType::Q4_K, k: 2048, rows: 8192, lpr: 16, wg: 256 }),
+     Some(Rule { ty: GgmlType::Q4_K, k: 4096, rows: 2048, lpr: 16, wg: 256 }),
+-    None,
+-    None,
++    None, None, None, None, None,
+ ];
+ 
+ const fn q8_rule(k: u64, rows: u32, lpr: u32, wg: u32) -> Option<Rule> {
+-- 
+2.43.0
+

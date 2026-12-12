@@ -1,0 +1,275 @@
+From 5663a51c6273a5d30844a8be19e71196910a102c Mon Sep 17 00:00:00 2001
+From: jarojarojaro-jaro <jarojarojaro-jaro@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 13:13:03 +0000
+Subject: [PATCH 04/14] Add SC117 kernel/oracle parity verifiers and exact KLD
+ formula
+
+---
+ crates/engine/examples/kld_vs_llama.rs        |  12 +-
+ crates/engine/examples/sc117_oracle_parity.rs |  79 +++++++++++
+ .../engine/examples/verify_sc117_kernels.rs   | 128 ++++++++++++++++++
+ 3 files changed, 216 insertions(+), 3 deletions(-)
+ create mode 100644 crates/engine/examples/sc117_oracle_parity.rs
+ create mode 100644 crates/engine/examples/verify_sc117_kernels.rs
+
+diff --git a/crates/engine/examples/kld_vs_llama.rs b/crates/engine/examples/kld_vs_llama.rs
+index 027b56e..5f47787 100644
+--- a/crates/engine/examples/kld_vs_llama.rs
++++ b/crates/engine/examples/kld_vs_llama.rs
+@@ -73,7 +73,8 @@ fn main() {
+     // Prefill 0..first in chunks of 1024
+     let mut pos = 0usize;
+     while pos < first {
+-        let len = (first - pos).min(1024);
++        let max_chunk = if std::env::var("PF_EXACT").is_ok_and(|v| v == "1") { 64 } else { 1024 };
++        let len = (first - pos).min(max_chunk);
+         for i in 0..len {
+             let emb = model::ple::embedding(&w, &ple_rows[pos + i]);
+             ple_buf[i * 2048..(i + 1) * 2048].copy_from_slice(&emb);
+@@ -145,7 +146,8 @@ fn main() {
+ 
+             let mut imax_base = 0usize;
+             let mut max_q = 0u16;
+-            let mut kld = log_sum_exp as f64;
++            let ml_lse = max_logit + log_sum_exp;
++            let mut kld = 0.0f64;
+             for i in 0..n_vocab {
+                 let q = base_q_at(i);
+                 if q > max_q {
+@@ -155,9 +157,13 @@ fn main() {
+                 let p_log_base = scale * q as f32 + min_lp;
+                 if p_log_base > -16.0f32 {
+                     let p_base = p_log_base.exp();
+-                    kld += (p_base * (p_log_base - logits[i] + max_logit)) as f64;
++                    kld += (p_base * (p_log_base - logits[i] + ml_lse)) as f64;
+                 }
+             }
++            if count < 8 || kld > 1.0 {
++                eprintln!("  pos={} tok_in={} tok_tgt={} kld={:.6} imax={} imax_base={} nll={:.3} nll_base={:.3}",
++                    p0 + c, toks[p0 + c], target_tok, kld, imax, imax_base, nll, nll_base);
++            }
+             sum_kld += kld;
+             sum_kld2 += kld * kld;
+             kld_vals.push(kld as f32);
+diff --git a/crates/engine/examples/sc117_oracle_parity.rs b/crates/engine/examples/sc117_oracle_parity.rs
+new file mode 100644
+index 0000000..5c1dddc
+--- /dev/null
++++ b/crates/engine/examples/sc117_oracle_parity.rs
+@@ -0,0 +1,79 @@
++//! End-to-end 40-layer parity test of SC117 GPU Decoder vs CPU FP32 Reference (`crates/reference`).
++use engine::decode::Decoder;
++use engine::sample::SampleParams;
++use engine::weights::load;
++use gpu::Gpu;
++use reference::{Logits, Opts, Reference, State, Trace, ops::Act};
++
++fn softmax(l: &[f32]) -> Vec<f64> {
++    let m = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
++    let e: Vec<f64> = l.iter().map(|&v| (v as f64 - m).exp()).collect();
++    let s: f64 = e.iter().sum();
++    e.into_iter().map(|v| v / s).collect()
++}
++fn kl(p: &[f64], q: &[f64]) -> f64 {
++    p.iter().zip(q).filter(|(a, _)| **a > 0.0).map(|(a, b)| a * (a / b.max(1e-300)).ln()).sum()
++}
++fn rel_l2(a: &[f32], b: &[f32]) -> f64 {
++    let (mut d, mut n) = (0f64, 0f64);
++    for (x, y) in a.iter().zip(b) {
++        d += (*x as f64 - *y as f64).powi(2);
++        n += (*y as f64).powi(2);
++    }
++    (d / n).sqrt()
++}
++fn argmax(v: &[f32]) -> usize {
++    v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0
++}
++
++fn main() {
++    let model_path = model::gguf::locate::find_model().expect("model");
++    let w = model::Weights::open(&model_path).expect("open");
++    // 16 deterministic tokens (English + Polish + code-like token IDs)
++    let toks: Vec<u32> = vec![
++        9707, 11, 1879, 0, 785, 3960, 1280, 315, 279, 1528, 374, 311, 2003, 264, 2182, 13
++    ];
++    let opts = Opts { act: Act::F32, kv_f16: true };
++    let r = Reference::new(&w, opts);
++    let mut st = State::new(&w);
++    let cpu_out = r.forward(&mut st, &toks, Logits::All, &mut Trace::off());
++
++    let gpu = Gpu::new().expect("gpu");
++    let (dw, _) = load(&gpu, &w.model, 0).expect("load");
++    let mut dec = Decoder::with_kv(&gpu, &dw, 16384, w.cfg.rms_eps, w.cfg.rope_freq_base as f32, false, false).expect("dec");
++    let ple_rows = model::ple::rows_for_sequence(&w.cfg, &toks);
++
++    let mut sum_kl = 0.0f64;
++    let mut max_kl = 0.0f64;
++    let mut max_rl2 = 0.0f64;
++    let mut same_top = 0usize;
++    // Run via 4-token windows (same path as verify windows & kld_vs_llama!)
++    for chunk_start in (0..toks.len()).step_by(4) {
++        let cols = (toks.len() - chunk_start).min(4);
++        let mut wple = vec![0f32; cols * 2048];
++        for c in 0..cols {
++            let emb = model::ple::embedding(&w, &ple_rows[chunk_start + c]);
++            wple[c * 2048..(c + 1) * 2048].copy_from_slice(&emb);
++        }
++        let params = vec![SampleParams::greedy(); cols];
++        dec.window(&toks[chunk_start..chunk_start + cols], chunk_start as u32, &wple, &params).unwrap();
++        dec.accept(cols as u32);
++        for c in 0..cols {
++            let pos = chunk_start + c;
++            let gl = dec.window_logits(c as u32).unwrap();
++            let cl = &cpu_out.logits[pos * w.cfg.vocab..(pos + 1) * w.cfg.vocab];
++            let rl2 = rel_l2(&gl, cl);
++            let k = kl(&softmax(cl), &softmax(&gl));
++            let ga = argmax(&gl);
++            let ca = argmax(cl);
++            if ga == ca { same_top += 1; }
++            sum_kl += k;
++            max_kl = max_kl.max(k);
++            max_rl2 = max_rl2.max(rl2);
++            println!("pos={pos:2} tok={:6} argmax gpu={ga:6} cpu={ca:6} rel_l2={rl2:.3e} kl={k:.3e}", toks[pos]);
++        }
++    }
++    println!("SUMMARY SC117 GPU vs CPU FP32 Oracle ({} pos): mean_kl={:.3e} max_kl={:.3e} max_rel_l2={:.3e} same_top={}/{}",
++        toks.len(), sum_kl / toks.len() as f64, max_kl, max_rl2, same_top, toks.len());
++    dw.free(&gpu);
++}
+diff --git a/crates/engine/examples/verify_sc117_kernels.rs b/crates/engine/examples/verify_sc117_kernels.rs
+new file mode 100644
+index 0000000..aba3d3b
+--- /dev/null
++++ b/crates/engine/examples/verify_sc117_kernels.rs
+@@ -0,0 +1,128 @@
++//! Verifies all SC117 GPU kernels (mv_*, mvr_*, dq_*+gemm, hc_down/up, embed, ple_mix) against CPU quant::dequantize.
++use engine::gemm::Gemm;
++use engine::matvec::{Batch, MatVec};
++use engine::weights::load;
++use gguf::GgmlType;
++use gpu::{Gpu, Heap, Staging};
++use std::collections::HashSet;
++
++fn main() {
++    let model_path = model::gguf::locate::find_model().expect("find model");
++    let w = model::Weights::open(&model_path).expect("open model");
++    let gpu = Gpu::new().expect("gpu");
++    let (dw, _) = load(&gpu, &w.model, 0).expect("load");
++    let mut mv = MatVec::new(&gpu).expect("mv");
++    let gemm = Gemm::new(&gpu, true).expect("gemm");
++
++    // Deterministic input vector x[0..8192]
++    let x_vec: Vec<f32> = (0..8192)
++        .map(|i| ((i as f32 * 0.1234567).sin() * 0.5) + ((i as f32 * 0.037).cos() * 0.25))
++        .collect();
++    let x_buf = gpu.buffer(Heap::Device, (x_vec.len() * 4) as u64).unwrap();
++    let y_buf = gpu.buffer(Heap::Device, (8192 * 4) as u64).unwrap();
++    {
++        let mut st = Staging::new(&gpu, 65536).unwrap();
++        let xb: Vec<u8> = x_vec.iter().flat_map(|f| f.to_le_bytes()).collect();
++        st.upload(&gpu, &x_buf, 0, &xb).unwrap();
++        st.flush(&gpu).unwrap();
++        st.destroy(&gpu);
++    }
++
++    let mut seen: HashSet<(GgmlType, u64)> = HashSet::new();
++    let mut failures = 0usize;
++
++    for t in w.model.tensors() {
++        if t.shard != 0 || t.dims.len() < 2 {
++            continue;
++        }
++        let k = t.dims[0];
++        let rows = t.dims[1] as u32;
++        if k < 256 || k > 8192 || rows > 8192 || (k % 256 != 0 && t.ty != GgmlType::F32 && t.ty != GgmlType::BF16) {
++            continue;
++        }
++        if !seen.insert((t.ty, k)) {
++            continue;
++        }
++        let dt = dw.get(&t.name).unwrap();
++        // CPU reference for expert 0 (first `rows` rows)
++        let mat_cpu = quant::dequantize_rows(&w.model, t, 0, rows as u64);
++        let mut y_cpu = vec![0f32; rows as usize];
++        for r in 0..rows as usize {
++            let mut acc = 0.0f64;
++            for c in 0..k as usize {
++                acc += mat_cpu[r * k as usize + c] as f64 * x_vec[c] as f64;
++            }
++            y_cpu[r] = acc as f32;
++        }
++
++        let run_mv = |mv: &MatVec, name: &str| -> f32 {
++            gpu.once(|r| {
++                mv.record_batch(r, dt.ty, dt.addr, k, rows, x_buf.addr, y_buf.addr, &Batch::ONE);
++                r.barrier_host();
++            }).unwrap();
++            let mut yb = vec![0u8; rows as usize * 4];
++            gpu.download(&y_buf, 0, &mut yb).unwrap();
++            let y_gpu: Vec<f32> = yb.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
++            let mut max_err = 0.0f32;
++            let mut max_rel = 0.0f32;
++            for i in 0..rows as usize {
++                let err = (y_gpu[i] - y_cpu[i]).abs();
++                let rel = err / y_cpu[i].abs().max(1e-4);
++                if err > max_err { max_err = err; }
++                if rel > max_rel { max_rel = rel; }
++            }
++            println!("{name:12} {:10} K={k:4} R={rows:4} ({:35}): max_abs={max_err:.3e} max_rel={max_rel:.3e}", dt.ty.name(), t.name);
++            max_err
++        };
++
++        mv.rows_kernels = false;
++        mv.dense_rows = false;
++        let e1 = run_mv(&mv, "mv_skel");
++        mv.rows_kernels = true;
++        mv.dense_rows = true;
++        let e2 = run_mv(&mv, "mv_mvr/mvd");
++
++        // Also test dq_* + gemm (split) if K % 256 == 0 and K <= 4096
++        let mut e3 = 0.0f32;
++        if k % 256 == 0 && k <= 4096 && rows <= 4096 {
++            let ws = gemm.w_scratch(rows, k as u32);
++            let xs = engine::gemm::x_bytes(64, k as u32);
++            let wt = gpu.buffer(Heap::Device, ws).unwrap();
++            let x16_hi = gpu.buffer(Heap::Device, xs).unwrap();
++            let x16_lo = gpu.buffer(Heap::Device, xs).unwrap();
++            let c_buf = gpu.buffer(Heap::Device, (engine::gemm::pad(rows) as u64) * 64 * 4).unwrap();
++            gpu.once(|r| {
++                gemm.record_decode(r, dt.ty, dt.addr, k as u32, rows, wt.addr);
++                gemm.record_pack(r, x_buf.addr, k as u32, k as u32, 1, x16_hi.addr, x16_lo.addr);
++                r.barrier();
++                gemm.record_mul(r, wt.addr, rows, k as u32, x16_hi.addr, x16_lo.addr, 1, c_buf.addr, engine::gemm::pad(rows));
++                r.barrier_host();
++            }).unwrap();
++            let mut cb = vec![0u8; rows as usize * 4];
++            gpu.download(&c_buf, 0, &mut cb).unwrap();
++            let y_gpu: Vec<f32> = cb.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
++            for i in 0..rows as usize {
++                let err = (y_gpu[i] - y_cpu[i]).abs();
++                if err > e3 { e3 = err; }
++            }
++            println!("{:12} {:10} K={k:4} R={rows:4} ({:35}): max_abs={e3:.3e}", "dq+gemm_s", dt.ty.name(), t.name);
++            gpu.free(wt);
++            gpu.free(x16_hi);
++            gpu.free(x16_lo);
++            gpu.free(c_buf);
++        }
++
++        if e1 > 1e-3 || e2 > 1e-3 || e3 > 1e-2 {
++            println!("  *** FAIL on {} {} ***", dt.ty.name(), t.name);
++            failures += 1;
++        }
++    }
++
++    mv.destroy(&gpu);
++    gemm.destroy(&gpu);
++    gpu.free(x_buf);
++    gpu.free(y_buf);
++    dw.free(&gpu);
++    println!("DONE verify_sc117_kernels: failures={failures}");
++    assert_eq!(failures, 0);
++}
+-- 
+2.43.0
+

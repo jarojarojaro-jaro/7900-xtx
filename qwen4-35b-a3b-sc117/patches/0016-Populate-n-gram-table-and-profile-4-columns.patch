@@ -1,0 +1,111 @@
+From e772790ec5dd5e70fabc6d7ec454d7e3fb4fc323 Mon Sep 17 00:00:00 2001
+From: Kernel <kernel@localhost>
+Date: Sat, 12 Dec 2026 00:20:34 +0100
+Subject: [PATCH] S5: map the n-gram table when it cannot be locked;
+ round_profile at 4 columns
+
+AMD_ENGINE_PLE_POPULATE=1: when mlock of the n-gram table fails on RLIMIT_MEMLOCK, MADV_POPULATE_READ
+maps the whole shard once (1.3 s for 21.8 GB from the page cache), so the first touch of each row is
+no page fault. SC117 qbench ABBA: median T=0 +1.5%, md5 24/24.
+round_profile: widths 2, 3 and 4 columns, 48 kernel labels.
+---
+ crates/engine/examples/round_profile.rs | 10 +++++-----
+ crates/gguf/src/model.rs                |  8 ++++++++
+ crates/server/src/engine_worker.rs      | 20 +++++++++++++++++---
+ 3 files changed, 30 insertions(+), 8 deletions(-)
+
+diff --git a/crates/engine/examples/round_profile.rs b/crates/engine/examples/round_profile.rs
+index 24fe6ea..140b4e3 100644
+--- a/crates/engine/examples/round_profile.rs
++++ b/crates/engine/examples/round_profile.rs
+@@ -105,7 +105,7 @@ fn main() {
+     let tok = tokenizer::Tokenizer::from_gguf(&w.model).unwrap();
+     let text = gguf::locate::prompt(&prompt);
+     let ids = tok.encode(&text, true);
+-    let need = depths.iter().max().unwrap() + 2 * 4 * rounds + 3 * 4 * rounds + 8;
++    let need = depths.iter().max().unwrap() + 2 * 4 * rounds + 3 * 4 * rounds + 4 * 4 * rounds + 8;
+     assert!(
+         ids.len() >= need,
+         "{prompt}: {} tokens, need {need}",
+@@ -235,7 +235,7 @@ fn main() {
+             ([s(t0, t1), s(t1, t2), s(t2, t3), s(t0, t3)], td, tw)
+         };
+         let mut measured = Vec::new();
+-        for cols in [2usize, 3] {
++        for cols in [2usize, 3, 4] {
+             // warm-up (records the commands)
+             for _ in 0..4 {
+                 round(&mut dec, &mut pos, cols);
+@@ -330,7 +330,7 @@ fn main() {
+             })
+             .collect();
+         let mut ablation = Vec::new();
+-        for cols in [2usize, 3] {
++        for cols in [2usize, 3, 4] {
+             let mut v: Vec<Vec<f64>> = vec![Vec::new(); skips.len()];
+             for i in 0..reps {
+                 let q = pos - 4 * (i + 1);
+@@ -387,8 +387,8 @@ fn main() {
+                     100.0 * (full - us) / wall[3]
+                 );
+             }
+-            println!("per-dispatch timestamps (µs per round, dispatches), top 16:");
+-            for (l, us, n) in labels.iter().take(16) {
++            println!("per-dispatch timestamps (µs per round, dispatches), top 48:");
++            for (l, us, n) in labels.iter().take(48) {
+                 println!("  {l:<34} {us:7.0}  {n}");
+             }
+             jl.row(json!({
+diff --git a/crates/gguf/src/model.rs b/crates/gguf/src/model.rs
+index c1c1531..0a13223 100644
+--- a/crates/gguf/src/model.rs
++++ b/crates/gguf/src/model.rs
+@@ -171,6 +171,14 @@ impl Model {
+     pub fn unlock(&self, t: &TensorInfo) -> std::io::Result<()> {
+         self.files[t.shard].mmap.unlock()
+     }
++    /// Maps every page of the shard that holds `t` into this process (`MADV_POPULATE_READ`, reading
++    /// what is not cached yet) without pinning it. Where [`Model::lock`] fails on `RLIMIT_MEMLOCK`, this
++    /// still removes the page fault behind the first touch of each n-gram row.
++    pub fn populate(&self, t: &TensorInfo) -> std::io::Result<()> {
++        self.files[t.shard]
++            .mmap
++            .advise(memmap2::Advice::PopulateRead)
++    }
+     /// Raw bytes of rows `[r0, r0 + n)` of a tensor viewed as a 2-D matrix of `row_len` columns.
+     pub fn rows(&self, t: &TensorInfo, r0: u64, n: u64) -> &[u8] {
+         assert!(
+diff --git a/crates/server/src/engine_worker.rs b/crates/server/src/engine_worker.rs
+index 96176f7..de20395 100644
+--- a/crates/server/src/engine_worker.rs
++++ b/crates/server/src/engine_worker.rs
+@@ -235,9 +235,23 @@ fn serve(
+                     "engine: n-gram table locked in RAM after {:.1} s",
+                     t.elapsed().as_secs_f64()
+                 ),
+-                Err(e) => eprintln!(
+-                    "engine: n-gram table not locked ({e}); raise LimitMEMLOCK for this service"
+-                ),
++                Err(e) => {
++                    eprintln!(
++                        "engine: n-gram table not locked ({e}); raise LimitMEMLOCK for this service"
++                    );
++                    // without the lock every first touch of a row is a page fault (≈ 2 µs, 16 rows a
++                    // token): map the whole table once instead
++                    if std::env::var("AMD_ENGINE_PLE_POPULATE").as_deref() == Ok("1") {
++                        let t = Instant::now();
++                        match w.model.populate(&w.ple_table.t) {
++                            Ok(()) => eprintln!(
++                                "engine: n-gram table mapped after {:.1} s",
++                                t.elapsed().as_secs_f64()
++                            ),
++                            Err(e) => eprintln!("engine: n-gram table not mapped ({e})"),
++                        }
++                    }
++                }
+             }
+             r.is_ok()
+         }));
+-- 
+2.53.0
+

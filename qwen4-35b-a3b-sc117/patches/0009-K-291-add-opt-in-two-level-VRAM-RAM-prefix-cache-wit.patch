@@ -1,0 +1,1480 @@
+From 52742b4b2ab05d567278bd3c0e9c4de1915eb0dc Mon Sep 17 00:00:00 2001
+From: jarojarojaro-jaro <jarojarojaro-jaro@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 13:58:49 +0000
+Subject: [PATCH 09/14] K-291: add opt-in two-level VRAM+RAM prefix cache with
+ system+tools pinning (--prefix-cache-mb / AMD_ENGINE_PREFIX_CACHE_MB)
+
+---
+ crates/engine/src/decode/ckpt/park.rs  | 102 ++++++++
+ crates/engine/src/spec.rs              |   4 +-
+ crates/engine/src/spec/generate.rs     |  52 +++-
+ crates/engine/src/spec/resume.rs       |  68 ++++--
+ crates/engine/src/spec/session.rs      | 217 ++++++++++++++++-
+ crates/engine/src/spec/stats.rs        |   3 +
+ crates/reference/src/lib.rs            |   1 +
+ crates/reference/src/prefix_cache.rs   | 324 +++++++++++++++++++++++++
+ crates/reference/tests/prefix_cache.rs | 109 +++++++++
+ crates/server/src/api/chat.rs          |   2 +
+ crates/server/src/api/prepare.rs       |  81 +++++++
+ crates/server/src/args.rs              |   7 +-
+ crates/server/src/engine_worker.rs     |  23 +-
+ crates/server/src/main.rs              |  13 +
+ crates/server/src/worker.rs            |   5 +
+ crates/server/tests/http.rs            |   2 +
+ 16 files changed, 971 insertions(+), 42 deletions(-)
+ create mode 100644 crates/reference/src/prefix_cache.rs
+ create mode 100644 crates/reference/tests/prefix_cache.rs
+
+diff --git a/crates/engine/src/decode/ckpt/park.rs b/crates/engine/src/decode/ckpt/park.rs
+index 600d8d3..d365e6f 100644
+--- a/crates/engine/src/decode/ckpt/park.rs
++++ b/crates/engine/src/decode/ckpt/park.rs
+@@ -36,6 +36,108 @@ impl<'g> Decoder<'g> {
+                 .sum::<u64>()
+     }
+ 
++    /// Host bytes [`Decoder::park_prefix_copy`] takes for the first `len` positions plus one
++    /// checkpoint slot.
++    pub(crate) fn park_prefix_size(&self, len: u32) -> u64 {
++        let (cells, pooled) = self.parked_cache_layout(len);
++        let slot_bytes = self
++            .slots
++            .iter()
++            .find(|s| s.len == len)
++            .map_or_else(|| self.ckpt_parts().iter().map(|p| p.2).sum(), |s| s.buf.size);
++        (2 * cells + pooled) * self.caches.len() as u64 + slot_bytes
++    }
++
++    /// Copies the first `len` positions (K/V cells + pooled indexer keys) and the existing
++    /// checkpoint at `len` into a standalone [`Parked`] snapshot in host memory (K-291), leaving
++    /// the live decoder and all its live checkpoints untouched.
++    pub fn park_prefix_copy(&mut self, len: u32) -> Result<Parked> {
++        assert!(len > 0);
++        let slot_idx = self
++            .slots
++            .iter()
++            .position(|s| s.len == len)
++            .expect("park_prefix_copy requires an existing checkpoint at len");
++        let slot_size = self.slots[slot_idx].buf.size;
++        let slot_h_src = self.slots[slot_idx].h_src;
++        let slot_mtp_pos = self.slots[slot_idx].mtp_pos;
++        let c = self.cache_layout();
++        let (cells, pooled) = self.parked_cache_layout(len);
++        let n = 2 * cells + pooled;
++        let total = n * self.caches.len() as u64 + slot_size;
++        self.gpu.check_budget(Heap::Host, total, self.park_keep)?;
++
++        let mut kv = Vec::with_capacity(self.caches.len());
++        for _ in &self.caches {
++            match self.gpu.buffer(Heap::Host, n) {
++                Ok(b) => kv.push(b),
++                Err(e) => {
++                    for b in kv {
++                        self.gpu.free(b);
++                    }
++                    return Err(e);
++                }
++            }
++        }
++        let slot_buf = match self.gpu.buffer(Heap::Host, slot_size) {
++            Ok(b) => b,
++            Err(e) => {
++                for b in kv {
++                    self.gpu.free(b);
++                }
++                return Err(e);
++            }
++        };
++
++        let synced = if c.tiered() {
++            self.tier_sync(len)
++        } else {
++            Ok(())
++        };
++        let r = synced.and_then(|_| {
++            self.gpu.once(|r| {
++                for (i, (src, dst)) in self.caches.iter().zip(&kv).enumerate() {
++                    if c.tiered() {
++                        r.copy(&self.hosts[i], c.hk(), dst, 0, cells);
++                        r.copy(&self.hosts[i], c.hv(), dst, cells, cells);
++                    } else {
++                        r.copy(src, c.k(), dst, 0, cells);
++                        r.copy(src, c.v(), dst, cells, cells);
++                    }
++                    r.copy(src, c.pooled(), dst, 2 * cells, pooled);
++                }
++            })
++        });
++        if let Err(e) = r {
++            for b in kv {
++                self.gpu.free(b);
++            }
++            self.gpu.free(slot_buf);
++            return Err(e);
++        }
++        // SAFETY: GPU is idle after `gpu.once`; both host buffers are mapped, disjoint, and equal size.
++        unsafe {
++            let src_ptr = self.slots[slot_idx]
++                .buf
++                .mapped()
++                .expect("checkpoint host buffer is mapped");
++            let dst_ptr = slot_buf.mapped().expect("pinned checkpoint buffer is mapped");
++            std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, slot_size as usize);
++        }
++        Ok(Parked {
++            len,
++            kv,
++            handed: false,
++            host: Vec::new(),
++            slots: vec![Slot {
++                len,
++                h_src: slot_h_src,
++                mtp_pos: slot_mtp_pos,
++                buf: slot_buf,
++            }],
++        })
++    }
++
+     /// Copies everything the decoder holds of the first `len` positions into host memory (TODO 7.6): the
+     /// K/V cells and pooled indexer keys of every attention cache (trunk and MTP, 12.7 KB per position
+     /// with Q8_0 cells) — and hands over the checkpoints up to `len`, which carry the rest (recurrent
+diff --git a/crates/engine/src/spec.rs b/crates/engine/src/spec.rs
+index 7c5cb3f..2e929fd 100644
+--- a/crates/engine/src/spec.rs
++++ b/crates/engine/src/spec.rs
+@@ -37,8 +37,8 @@ mod accept;
+ pub use accept::{Verdict, column_draws, commit_draws, verdict};
+ mod session;
+ pub mod suffix;
+-pub use session::Session;
+-use session::{SWAP_MIN, Shelved, checkpoint};
++pub use session::{PrefixCacheConfig, Session};
++use session::{SWAP_MIN, Shelved, checkpoint, checkpoint_pinned};
+ use timeline::{Probe, Side};
+ 
+ /// Token ids ranked by frequency in local source code and documentation (`data/draft_vocab.u32`, made by
+diff --git a/crates/engine/src/spec/generate.rs b/crates/engine/src/spec/generate.rs
+index 2db4b6e..bb23421 100644
+--- a/crates/engine/src/spec/generate.rs
++++ b/crates/engine/src/spec/generate.rs
+@@ -36,6 +36,12 @@ pub fn generate_in(
+         let p = prompt.to_vec();
+         std::thread::spawn(move || suffix::SuffixIndex::over(p))
+     });
++    let pin_prefix = std::mem::take(&mut sess.next_pin_prefix);
++    let pin_prefix = if pin_prefix > 0 && pin_prefix < np - 1 && cfg.images.is_empty() {
++        pin_prefix
++    } else {
++        0
++    };
+     let plan = images::Plan::new(prompt, cfg.images);
+     let mut start = resume(dec, sess, &mut st, plan.ident(prompt), spec, cfg.park)?;
+     let ch = Chunks::new(np, dec.ctx as usize);
+@@ -83,8 +89,14 @@ pub fn generate_in(
+         }
+         // Prefill chunks first (TODO 7.1), of any size (7.7). A chunk with MTP cells needs the hidden
+         // row of the position before it: after a window (a resumed sequence) one quiet step comes first.
+-        let left = np - 1 - pos;
+-        let chunk = ch.at(pos);
++        // K-291: when pinning a system+tools prefix, stop the chunk cleanly at `pin_prefix`.
++        let cap_to_pin = pin_prefix > 0 && pos < pin_prefix;
++        let left = if cap_to_pin { pin_prefix - pos } else { np - 1 - pos };
++        let chunk = if cap_to_pin {
++            ch.at(pos).min(pin_prefix - pos)
++        } else {
++            ch.at(pos)
++        };
+         let fits = cfg.prefill && dec.prefill_fits(pos as u32, chunk as u32);
+         let (rows, want_chunk) = plan.chunk(pos, chunk, fits, ch.min(pos, chunk));
+         if want_chunk && (!spec || dec.prefill_ready(pos as u32)) {
+@@ -92,7 +104,13 @@ pub fn generate_in(
+                 Some((p, n, v)) if p == pos && n == chunk => v,
+                 _ => gather(pos, chunk),
+             };
+-            let next = (pos + chunk, ch.at(pos + chunk));
++            let next_pos = pos + chunk;
++            let next_chunk = if pin_prefix > 0 && next_pos < pin_prefix {
++                ch.at(next_pos).min(pin_prefix - next_pos)
++            } else {
++                ch.at(next_pos)
++            };
++            let next = (next_pos, next_chunk);
+             let (r, v) = std::thread::scope(|s| {
+                 let h = (next.1 >= CHUNK_MIN).then(|| s.spawn(|| gather(next.0, next.1)));
+                 let r =
+@@ -102,8 +120,16 @@ pub fn generate_in(
+             r?;
+             ahead = v.map(|v| (next.0, next.1, v));
+             pos += chunk;
+-            if plan.due(cfg.ckpt_every, pos, last_ck, np) {
+-                checkpoint(dec, &mut st, pos, None, np - 1)?;
++            if pin_prefix > 0 && pos == pin_prefix {
++                if dec.checkpoint_at(pos as u32) != Some(pos as u32) {
++                    checkpoint_pinned(dec, &mut st, pos, None, np - 1, pin_prefix)?;
++                }
++                if sess.pin_prefix(dec, &prompt[..pin_prefix], spec) {
++                    st.pinned_saved = true;
++                }
++                last_ck = pos;
++            } else if plan.due(cfg.ckpt_every, pos, last_ck, np) {
++                checkpoint_pinned(dec, &mut st, pos, None, np - 1, pin_prefix)?;
+                 last_ck = pos;
+             }
+             continue;
+@@ -123,15 +149,23 @@ pub fn generate_in(
+             dec.step_quiet(prompt[pos], pos as u32, &ple(&prompt[..pos], prompt[pos]))?;
+             pos += 1;
+         }
+-        if plan.due(cfg.ckpt_every, pos, last_ck, np) {
+-            checkpoint(dec, &mut st, pos, spec.then(|| prompt[pos]), np - 1)?;
++        if pin_prefix > 0 && pos == pin_prefix {
++            if dec.checkpoint_at(pos as u32) != Some(pos as u32) {
++                checkpoint_pinned(dec, &mut st, pos, spec.then(|| prompt[pos]), np - 1, pin_prefix)?;
++            }
++            if sess.pin_prefix(dec, &prompt[..pin_prefix], spec) {
++                st.pinned_saved = true;
++            }
++            last_ck = pos;
++        } else if plan.due(cfg.ckpt_every, pos, last_ck, np) {
++            checkpoint_pinned(dec, &mut st, pos, spec.then(|| prompt[pos]), np - 1, pin_prefix)?;
+             last_ck = pos;
+         }
+     }
+     // The next request's history will differ from this sequence somewhere after the prompt: keep the
+     // state of this point (unless the request resumed exactly here from a checkpoint).
+     if dec.checkpoint_at(np as u32 - 1) != Some(np as u32 - 1) {
+-        checkpoint(dec, &mut st, np - 1, spec.then(|| prompt[np - 1]), np - 1)?;
++        checkpoint_pinned(dec, &mut st, np - 1, spec.then(|| prompt[np - 1]), np - 1, pin_prefix)?;
+     }
+     // committed tokens are fed before each proposal; the region starts where the prompt ends
+     let mut index = index.map_or_else(Default::default, |h| h.join().unwrap());
+@@ -166,7 +200,7 @@ pub fn generate_in(
+         // ... and somewhere inside the answer: keep points there too
+         if cfg.ckpt_gen > 0 && pos0 - last_ck >= cfg.ckpt_gen {
+             let t = Instant::now();
+-            checkpoint(dec, &mut st, pos0, spec.then_some(id_last), np - 1)?;
++            checkpoint_pinned(dec, &mut st, pos0, spec.then_some(id_last), np - 1, pin_prefix)?;
+             tl.ckpt_s += t.elapsed().as_secs_f64();
+             last_ck = pos0;
+         }
+diff --git a/crates/engine/src/spec/resume.rs b/crates/engine/src/spec/resume.rs
+index 575028e..f9ef6d3 100644
+--- a/crates/engine/src/spec/resume.rs
++++ b/crates/engine/src/spec/resume.rs
+@@ -16,6 +16,7 @@ pub(super) fn resume(
+     park: usize,
+ ) -> Result<usize> {
+     let np = prompt.len();
++    let park = sess.effective_park_limit(park);
+     // Positions whose state can be kept: the common prefix with what the decoder holds, and never the
+     // last prompt token (its step produces the first prediction). `r_live` = where the live sequence
+     // can be resumed inside it.
+@@ -28,7 +29,7 @@ pub(super) fn resume(
+         dec.checkpoint_at(same as u32).map_or(0, |c| c as usize)
+     };
+     // The same for the parked sequences: is one of them the better start?
+-    let best = sess
++    let mut best = sess
+         .shelf
+         .iter()
+         .filter(|s| s.spec == spec)
+@@ -38,6 +39,28 @@ pub(super) fn resume(
+         })
+         .max()
+         .filter(|&(r, _)| r >= r_live + SWAP_MIN);
++    // K-291: also check the protected L2 pinned system+tools prefix slot (never evicted by LRU).
++    let pinned_resume = sess.prefix_cache.and_then(|pc| {
++        let pin = sess.pinned.as_ref()?;
++        if pin.spec != spec {
++            return None;
++        }
++        let plen = pin.seq.len();
++        if plen < pc.pin_min_tokens || plen >= np || prompt[..plen] != pin.seq[..] {
++            return None;
++        }
++        if pin.p.checkpoint_at(plen as u32) != Some(plen as u32) {
++            return None;
++        }
++        if plen >= r_live + pc.pin_min_tokens && best.map_or(true, |(r, _)| plen > r) {
++            Some(plen)
++        } else {
++            None
++        }
++    });
++    if pinned_resume.is_some() {
++        best = None;
++    }
+     // A request that leaves the parked sequence before the end of that sequence's own prompt is
+     // another branch of it (a sub-agent on the shared system prompt, an edited history): the
+     // prefix is copied back and the sequence stays parked, so its own continuation still finds
+@@ -55,7 +78,7 @@ pub(super) fn resume(
+     // state. Its end gets a checkpoint first: a parked sequence resumes at checkpoints only.
+     let t_swap = Instant::now();
+     let leaves = sess.fed > 0 && same + 1 < sess.np && sess.fed >= r_live + SWAP_MIN;
+-    if park > 0 && (leaves || (best.is_some() && sess.fed >= SWAP_MIN)) {
++    if park > 0 && (leaves || ((best.is_some() || pinned_resume.is_some()) && sess.fed >= SWAP_MIN)) {
+         let fed = sess.fed as u32;
+         checkpoint(
+             dec,
+@@ -89,22 +112,33 @@ pub(super) fn resume(
+             }
+         }
+     }
+-    let (same, r_live) = match best {
+-        Some((resume, used)) => {
+-            let i = sess.shelf.iter().position(|s| s.used == used).unwrap();
+-            if stays {
+-                // used just now: the last to go when room is needed
+-                sess.clock += 1;
+-                sess.shelf[i].used = sess.clock;
+-                dec.unpark_copy(&sess.shelf[i].p, resume as u32)?;
+-            } else {
+-                let s = sess.shelf.remove(i);
+-                dec.unpark_prefix(s.p, resume as u32)?;
++    let restored_by_copy = stays || pinned_resume.is_some();
++    let (same, r_live) = if let Some(resume) = pinned_resume {
++        let pin = sess.pinned.as_mut().unwrap();
++        sess.clock += 1;
++        pin.used = sess.clock;
++        dec.unpark_copy(&pin.p, resume as u32)?;
++        st.unparked = true;
++        st.pinned_hit = true;
++        (resume, resume)
++    } else {
++        match best {
++            Some((resume, used)) => {
++                let i = sess.shelf.iter().position(|s| s.used == used).unwrap();
++                if stays {
++                    // used just now: the last to go when room is needed
++                    sess.clock += 1;
++                    sess.shelf[i].used = sess.clock;
++                    dec.unpark_copy(&sess.shelf[i].p, resume as u32)?;
++                } else {
++                    let s = sess.shelf.remove(i);
++                    dec.unpark_prefix(s.p, resume as u32)?;
++                }
++                st.unparked = true;
++                (resume, resume)
+             }
+-            st.unparked = true;
+-            (resume, resume)
++            None => (same, r_live),
+         }
+-        None => (same, r_live),
+     };
+     if st.parked || st.unparked {
+         st.swap_s = t_swap.elapsed().as_secs_f64();
+@@ -116,7 +150,7 @@ pub(super) fn resume(
+     } else {
+         // later checkpoints are no prefixes of this prompt (none exist when resuming at the end)
+         dec.checkpoint_trim(same as u32, false);
+-        if st.unparked && stays {
++        if st.unparked && restored_by_copy {
+             // the copy left the decoder at the parked checkpoint
+         } else if st.parked && !st.unparked {
+             // the live sequence was parked just now: the decoder still holds its cells, the
+diff --git a/crates/engine/src/spec/session.rs b/crates/engine/src/spec/session.rs
+index 97fca80..cb89de5 100644
+--- a/crates/engine/src/spec/session.rs
++++ b/crates/engine/src/spec/session.rs
+@@ -25,6 +25,36 @@ use super::*;
+ /// the 11 caches at 262144) whatever the sequence's length, so the shelf holds one sequence of this
+ /// kind at most, outside the byte budget below: the engine then has two sets of host blocks, the
+ /// decoder's and the parked one's (or a spare set once the parked one is back).
++/// Opt-in configuration for the two-level VRAM + Host RAM prefix cache with pinned system+tools
++/// prefix (K-291, lxe: `multi-session-prefix-cache-host-parking`, `protected-lru-prefix-cache-segment`).
++/// When `Session::prefix_cache` is `None` (default), behaviour is bit-for-bit identical to `sc117`.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct PrefixCacheConfig {
++    /// Total host-RAM budget in bytes for L2 parked sessions + pinned system+tools prefix.
++    pub budget_bytes: u64,
++    /// Maximum number of unprotected L2 parked sequences on the LRU shelf.
++    pub park_slots: usize,
++    /// Minimum system+tools prefix length (tokens) eligible for L2 pinning.
++    pub pin_min_tokens: usize,
++}
++
++impl PrefixCacheConfig {
++    /// Standard K-291 two-level cache configuration for a `mib`-MiB host RAM L2 budget:
++    /// 8 LRU shelf slots, protected pinned prefix capped at 50% of budget, minimum 64 tokens.
++    pub fn from_mib(mib: u64) -> Self {
++        Self {
++            budget_bytes: mib << 20,
++            park_slots: 8,
++            pin_min_tokens: 64,
++        }
++    }
++
++    /// Protected segment cap (50% of L2 host-RAM budget, per `protected-lru-prefix-cache-segment`).
++    pub fn pin_budget_bytes(&self) -> u64 {
++        self.budget_bytes / 2
++    }
++}
++
+ #[derive(Default)]
+ pub struct Session {
+     /// Every token of the last sequence with a known id.
+@@ -37,6 +67,13 @@ pub struct Session {
+     pub(super) np: usize,
+     pub(super) shelf: Vec<Shelved>,
+     pub(super) clock: u64,
++    /// Opt-in K-291 two-level prefix cache policy (`None` = stock `sc117`).
++    pub(super) prefix_cache: Option<PrefixCacheConfig>,
++    /// Dedicated protected L2 Host-RAM slot for the pinned `system+tools` prefix (never evicted by
++    /// unprotected LRU shelf traffic).
++    pub(super) pinned: Option<Shelved>,
++    /// Token length of the `system+tools` prefix boundary for the next `generate_in` call (`0` = off).
++    pub(super) next_pin_prefix: usize,
+ }
+ 
+ /// A sequence in host memory.
+@@ -76,6 +113,102 @@ impl Session {
+     ///
+     /// Returns `false` and releases nothing when the live sequence cannot be parked: the budget
+     /// or the count cannot be met, or host memory would still be short after the releases.
++    /// Creates a session with the opt-in K-291 two-level prefix cache enabled.
++    pub fn with_prefix_cache(cfg: PrefixCacheConfig) -> Self {
++        Self {
++            prefix_cache: Some(cfg),
++            ..Self::default()
++        }
++    }
++
++    /// Sets the `system+tools` prefix boundary length (in tokens) for the next [`generate_in`] call.
++    /// No-op when `prefix_cache` is `None`.
++    pub fn set_pin_prefix(&mut self, len: usize) {
++        self.next_pin_prefix = if self.prefix_cache.is_some() { len } else { 0 };
++    }
++
++    /// Length of the currently pinned L2 system+tools prefix (0 if none).
++    pub fn pinned_len(&self) -> usize {
++        self.pinned.as_ref().map_or(0, |s| s.seq.len())
++    }
++
++    /// Host bytes held by the pinned L2 system+tools prefix (0 if none).
++    pub fn pinned_bytes(&self) -> u64 {
++        self.pinned.as_ref().map_or(0, Shelved::bytes)
++    }
++
++    /// Active L2 host-RAM byte budget available to the unprotected LRU shelf.
++    pub(super) fn shelf_budget(&self) -> u64 {
++        match self.prefix_cache {
++            Some(cfg) => cfg.budget_bytes.saturating_sub(self.pinned_bytes()),
++            None => PARK_BUDGET,
++        }
++    }
++
++    /// Active L2 LRU shelf slot limit (respecting `prefix_cache` when enabled).
++    pub(super) fn effective_park_limit(&self, park: usize) -> usize {
++        match self.prefix_cache {
++            Some(cfg) if park > 0 => cfg.park_slots.max(park),
++            _ => park,
++        }
++    }
++
++    /// Pins `prefix` (must match a live checkpoint at `prefix.len()`) in the protected L2 Host-RAM
++    /// slot if `prefix_cache` is enabled, `prefix.len() >= pin_min_tokens`, and it fits within
++    /// `pin_budget_bytes`. Never evicts or disturbs the live sequence.
++    pub(super) fn pin_prefix(
++        &mut self,
++        dec: &mut Decoder,
++        prefix: &[u32],
++        spec: bool,
++    ) -> bool {
++        let Some(cfg) = self.prefix_cache else {
++            return false;
++        };
++        let len = prefix.len();
++        if len < cfg.pin_min_tokens {
++            return false;
++        }
++        if self
++            .pinned
++            .as_ref()
++            .is_some_and(|p| p.spec == spec && p.seq.as_slice() == prefix)
++        {
++            return false;
++        }
++        let need = dec.park_prefix_size(len as u32) + (len as u64) * 4;
++        if need > cfg.pin_budget_bytes() {
++            return false;
++        }
++        // Evict unprotected LRU shelf entries first if needed so pinned + shelf stays within budget.
++        let target_shelf_budget = cfg.budget_bytes.saturating_sub(need);
++        while self.shelf.iter().map(Shelved::bytes).sum::<u64>() > target_shelf_budget {
++            let Some(i) = (0..self.shelf.len()).min_by_key(|&i| self.shelf[i].used) else {
++                break;
++            };
++            dec.unpark_drop(self.shelf.remove(i).p);
++        }
++        // Release previous pinned entry before allocating the new one so host memory is reused cleanly.
++        let old = self.pinned.take();
++        if let Some(old_pin) = old {
++            dec.unpark_drop(old_pin.p);
++        }
++        match dec.park_prefix_copy(len as u32) {
++            Ok(p) => {
++                self.clock += 1;
++                self.pinned = Some(Shelved {
++                    seq: prefix.to_vec(),
++                    spec,
++                    np: len + 1,
++                    p,
++                    used: self.clock,
++                });
++                true
++            }
++            Err(_) => false,
++        }
++    }
++
+     pub(super) fn make_room(
+         &mut self,
+         dec: &mut Decoder,
+@@ -86,6 +219,7 @@ impl Session {
+     ) -> bool {
+         let bytes = dec.park_size(len) + u64::from(len) * 4;
+         let handed = dec.parks_handed(len);
++        let budget = self.shelf_budget();
+         let shelf: Vec<Entry> = (self.shelf.iter())
+             .map(|s| Entry {
+                 bytes: s.bytes(),
+@@ -93,7 +227,7 @@ impl Session {
+                 handed: s.p.handed(),
+             })
+             .collect();
+-        let Some(gone) = victims(&shelf, limit, bytes, keep, stays, handed) else {
++        let Some(gone) = victims_with_budget(&shelf, limit, budget, bytes, keep, stays, handed) else {
+             return false;
+         };
+         let kept = self.shelf.iter().find(|s| Some(s.used) == keep);
+@@ -155,8 +289,11 @@ impl Session {
+         }
+     }
+ 
+-    /// Releases the parked sequences. Call it before the decoder is destroyed.
++    /// Releases the parked sequences and any pinned prefix. Call it before the decoder is destroyed.
+     pub fn destroy(mut self, dec: &mut Decoder) {
++        if let Some(pin) = self.pinned.take() {
++            dec.unpark_drop(pin.p);
++        }
+         for s in self.shelf.drain(..) {
+             dec.unpark_drop(s.p);
+         }
+@@ -170,7 +307,7 @@ impl Session {
+     /// Host bytes of the parked sequences, without the host blocks of a handed-over one
+     /// ([`Session::parked_host_bytes`]).
+     pub fn parked_bytes(&self) -> u64 {
+-        self.shelf.iter().map(Shelved::bytes).sum()
++        self.shelf.iter().map(Shelved::bytes).sum::<u64>() + self.pinned_bytes()
+     }
+ 
+     /// Bytes of the host blocks that handed-over sequences hold (TODO T5).
+@@ -191,6 +328,7 @@ struct Entry {
+ /// `handed`) can be parked within `limit` sequences and the byte budget — the least recently used
+ /// first, never the one used at `keep` — or `None` if no choice of them makes room. `stays`: the
+ /// kept sequence remains on the shelf (otherwise it is about to leave and does not count).
++#[cfg(test)]
+ fn victims(
+     shelf: &[Entry],
+     limit: usize,
+@@ -198,9 +336,21 @@ fn victims(
+     keep: Option<u64>,
+     stays: bool,
+     handed: bool,
++) -> Option<Vec<usize>> {
++    victims_with_budget(shelf, limit, PARK_BUDGET, bytes, keep, stays, handed)
++}
++
++fn victims_with_budget(
++    shelf: &[Entry],
++    limit: usize,
++    budget: u64,
++    bytes: u64,
++    keep: Option<u64>,
++    stays: bool,
++    handed: bool,
+ ) -> Option<Vec<usize>> {
+     let kept = shelf.iter().position(|s| Some(s.used) == keep);
+-    if bytes + kept.map_or(0, |i| shelf[i].bytes) > PARK_BUDGET {
++    if bytes + kept.map_or(0, |i| shelf[i].bytes) > budget {
+         return None;
+     }
+     let mut gone = Vec::new();
+@@ -216,7 +366,7 @@ fn victims(
+     loop {
+         let left = (0..shelf.len()).filter(|i| !gone.contains(i));
+         let held: u64 = left.clone().map(|i| shelf[i].bytes).sum();
+-        if held + bytes <= PARK_BUDGET && left.clone().count() < cap {
++        if held + bytes <= budget && left.clone().count() < cap {
+             break;
+         }
+         let i = left
+@@ -232,20 +382,39 @@ fn victims(
+ /// When the slots are full, the checkpoint whose loss joins the two smallest neighbouring gaps makes
+ /// room — but never the one at `pin` (the end of this request's prompt: the most likely place for the
+ /// next request to resume) and never the newest.
++/// Chooses the L1 checkpoint slot index to drop when full, protecting `pin` (prompt end),
++/// `pin_prefix` (system+tools boundary, 0 = none), and the newest slot.
++fn pick_ckpt_victim(l: &[u32], pin: usize, pin_prefix: usize) -> Option<usize> {
++    if l.len() < 2 {
++        return None;
++    }
++    (0..l.len() - 1)
++        .filter(|&i| l[i] as usize != pin && (pin_prefix == 0 || l[i] as usize != pin_prefix))
++        .min_by_key(|&i| l[i + 1] - if i == 0 { 0 } else { l[i - 1] })
++}
++
+ pub(super) fn checkpoint(
+     dec: &mut Decoder,
+     st: &mut Stats,
+     len: usize,
+     mtp_tok: Option<u32>,
+     pin: usize,
++) -> Result<()> {
++    checkpoint_pinned(dec, st, len, mtp_tok, pin, 0)
++}
++
++pub(super) fn checkpoint_pinned(
++    dec: &mut Decoder,
++    st: &mut Stats,
++    len: usize,
++    mtp_tok: Option<u32>,
++    pin: usize,
++    pin_prefix: usize,
+ ) -> Result<()> {
+     let t = Instant::now();
+     let l = dec.checkpoints();
+     if l.len() >= CKPT_SLOTS && !l.contains(&(len as u32)) {
+-        let gone = (0..l.len() - 1)
+-            .filter(|&i| l[i] as usize != pin)
+-            .min_by_key(|&i| l[i + 1] - if i == 0 { 0 } else { l[i - 1] });
+-        if let Some(i) = gone {
++        if let Some(i) = pick_ckpt_victim(&l, pin, pin_prefix) {
+             dec.checkpoint_drop(l[i]);
+         }
+     }
+@@ -322,4 +491,34 @@ mod tests {
+             Some(vec![])
+         );
+     }
++
++    #[test]
++    fn prefix_cache_protected_budget_and_ckpt_pin() {
++        let cfg = PrefixCacheConfig::from_mib(8192);
++        assert_eq!(cfg.budget_bytes, 8 << 30);
++        assert_eq!(cfg.pin_budget_bytes(), 4 << 30);
++        assert_eq!(cfg.park_slots, 8);
++        assert_eq!(cfg.pin_min_tokens, 64);
++
++        // Suppose 2 GiB is occupied by the pinned system+tools prefix, leaving 6 GiB for the LRU shelf.
++        let shelf_budget = cfg.budget_bytes - (2 << 30);
++        let shelf = [e(2, 1, false), e(2, 2, false), e(2, 3, false)];
++        // Adding a 2 GiB session evicts only the oldest unprotected shelf entry (index 0)
++        assert_eq!(
++            victims_with_budget(&shelf, cfg.park_slots, shelf_budget, 2 << 30, None, false, false),
++            Some(vec![0])
++        );
++        // A 7 GiB session cannot exceed the remaining 6 GiB shelf budget (pinned 2 GiB is never evicted)
++        assert_eq!(
++            victims_with_budget(&shelf, cfg.park_slots, shelf_budget, 7 << 30, None, false, false),
++            None
++        );
++
++        // L1 checkpoint victim picker protects both prompt end (`pin`) and system+tools (`pin_prefix`)
++        let slots = vec![500, 1024, 1500, 2200, 4096];
++        // Neighbor gaps: idx0=1024, idx1=1000 (smallest!), idx2=1176, idx3=2596
++        assert_eq!(pick_ckpt_victim(&slots, 4096, 0), Some(1));
++        // Protecting pin_prefix=1024 skips idx1 and evicts idx0 instead
++        assert_eq!(pick_ckpt_victim(&slots, 4096, 1024), Some(0));
++    }
+ }
+diff --git a/crates/engine/src/spec/stats.rs b/crates/engine/src/spec/stats.rs
+index e98ad07..468b471 100644
+--- a/crates/engine/src/spec/stats.rs
++++ b/crates/engine/src/spec/stats.rs
+@@ -35,6 +35,9 @@ pub struct Stats {
+     pub parked: bool,
+     pub unparked: bool,
+     pub swap_s: f64,
++    /// Two-level prefix cache (K-291): hit / saved the pinned system+tools prefix in host RAM.
++    pub pinned_hit: bool,
++    pub pinned_saved: bool,
+     /// Wall seconds of each round (or plain step) of the generation phase, in order (TODO B2): the
+     /// per-round latency whose spread the benchmarks report.
+     pub round_s: Vec<f32>,
+diff --git a/crates/reference/src/lib.rs b/crates/reference/src/lib.rs
+index afa201b..9a5d71c 100644
+--- a/crates/reference/src/lib.rs
++++ b/crates/reference/src/lib.rs
+@@ -10,6 +10,7 @@
+ pub mod dflash;
+ pub mod dump;
+ pub mod ops;
++pub mod prefix_cache;
+ pub mod vit;
+ 
+ mod attn;
+diff --git a/crates/reference/src/prefix_cache.rs b/crates/reference/src/prefix_cache.rs
+new file mode 100644
+index 0000000..57ac891
+--- /dev/null
++++ b/crates/reference/src/prefix_cache.rs
+@@ -0,0 +1,324 @@
++//! Reference CPU model of the K-291 two-level prefix cache (L1 active state + L2 host-RAM
++//! byte-serialized snapshots + protected pinned `system+tools` slot).
++//!
++//! Mirrors `engine::decode::ckpt` + `engine::spec::Session` on `reference::State` so CPU tests can
++//! verify bit-exact byte equality of all 10 attention KV caches and all 30 GDN recurrent states
++//! between a cold prefill and a state restored from the pinned L2 host-RAM snapshot.
++
++use crate::State;
++
++fn f32s_to_le_bytes(v: &[f32]) -> Vec<u8> {
++    let mut out = Vec::with_capacity(v.len() * 4);
++    for &x in v {
++        out.extend_from_slice(&x.to_le_bytes());
++    }
++    out
++}
++
++fn le_bytes_to_f32s(b: &[u8]) -> Vec<f32> {
++    assert_eq!(b.len() % 4, 0);
++    b.chunks_exact(4)
++        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
++        .collect()
++}
++
++fn push_blob(dst: &mut Vec<u8>, data: &[f32]) {
++    dst.extend_from_slice(&(data.len() as u64).to_le_bytes());
++    dst.extend_from_slice(&f32s_to_le_bytes(data));
++}
++
++fn read_blob(src: &[u8], off: &mut usize) -> Vec<f32> {
++    let len = u64::from_le_bytes(src[*off..*off + 8].try_into().unwrap()) as usize;
++    *off += 8;
++    let byte_len = len * 4;
++    let v = le_bytes_to_f32s(&src[*off..*off + byte_len]);
++    *off += byte_len;
++    v
++}
++
++/// Byte-serialized L2 host-RAM snapshot of a hybrid Qwen4 sequence state:
++/// attention KV + indexer buffers (`kv_bytes`), all 30 GDN recurrent states + conv windows
++/// (`gdn_bytes`), PLE conv history (`ple_conv_bytes`), and token/position metadata.
++#[derive(Clone)]
++pub struct StateSnapshot {
++    pub toks: Vec<u32>,
++    pub pos: Vec<[u32; 3]>,
++    pub next_pos: u32,
++    pub kv_bytes: Vec<u8>,
++    pub gdn_bytes: Vec<u8>,
++    pub ple_conv_bytes: Vec<u8>,
++}
++
++impl StateSnapshot {
++    pub fn capture(st: &State) -> Self {
++        let mut kv_bytes = Vec::new();
++        for a in &st.attn {
++            if let Some(c) = a {
++                kv_bytes.push(1);
++                push_blob(&mut kv_bytes, &c.k);
++                push_blob(&mut kv_bytes, &c.v);
++                push_blob(&mut kv_bytes, &c.idx_raw);
++                push_blob(&mut kv_bytes, &c.idx_pooled);
++            } else {
++                kv_bytes.push(0);
++            }
++        }
++        let mut gdn_bytes = Vec::new();
++        for g in &st.gdn {
++            if let Some(s) = g {
++                gdn_bytes.push(1);
++                push_blob(&mut gdn_bytes, &s.s);
++                push_blob(&mut gdn_bytes, &s.conv);
++            } else {
++                gdn_bytes.push(0);
++            }
++        }
++        let ple_conv_bytes = f32s_to_le_bytes(&st.ple_conv);
++        Self {
++            toks: st.toks.clone(),
++            pos: st.pos.clone(),
++            next_pos: st.next_pos,
++            kv_bytes,
++            gdn_bytes,
++            ple_conv_bytes,
++        }
++    }
++
++    pub fn restore(&self, st: &mut State) {
++        st.toks.clone_from(&self.toks);
++        st.pos.clone_from(&self.pos);
++        st.next_pos = self.next_pos;
++        st.ple_conv = le_bytes_to_f32s(&self.ple_conv_bytes);
++
++        let mut off = 0usize;
++        for slot in &mut st.attn {
++            let present = self.kv_bytes[off];
++            off += 1;
++            if present == 1 {
++                let c = slot.as_mut().expect("attn layer mismatch");
++                c.k = read_blob(&self.kv_bytes, &mut off);
++                c.v = read_blob(&self.kv_bytes, &mut off);
++                c.idx_raw = read_blob(&self.kv_bytes, &mut off);
++                c.idx_pooled = read_blob(&self.kv_bytes, &mut off);
++            } else {
++                assert!(slot.is_none(), "expected recurrent layer");
++            }
++        }
++        assert_eq!(off, self.kv_bytes.len());
++
++        let mut goff = 0usize;
++        for slot in &mut st.gdn {
++            let present = self.gdn_bytes[goff];
++            goff += 1;
++            if present == 1 {
++                let g = slot.as_mut().expect("gdn layer mismatch");
++                g.s = read_blob(&self.gdn_bytes, &mut goff);
++                g.conv = read_blob(&self.gdn_bytes, &mut goff);
++            } else {
++                assert!(slot.is_none(), "expected attention layer");
++            }
++        }
++        assert_eq!(goff, self.gdn_bytes.len());
++    }
++
++    pub fn total_bytes(&self) -> usize {
++        self.kv_bytes.len()
++            + self.gdn_bytes.len()
++            + self.ple_conv_bytes.len()
++            + self.toks.len() * 4
++            + self.pos.len() * 12
++    }
++}
++
++/// Byte-level comparison summary between two `reference::State` instances.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct StateByteDiff {
++    pub kv_bytes_checked: usize,
++    pub kv_bytes_diff: usize,
++    pub gdn_s_bytes_checked: usize,
++    pub gdn_s_bytes_diff: usize,
++    pub gdn_conv_bytes_checked: usize,
++    pub gdn_conv_bytes_diff: usize,
++    pub ple_bytes_checked: usize,
++    pub ple_bytes_diff: usize,
++}
++
++impl StateByteDiff {
++    pub fn is_exact(&self) -> bool {
++        self.kv_bytes_diff == 0
++            && self.gdn_s_bytes_diff == 0
++            && self.gdn_conv_bytes_diff == 0
++            && self.ple_bytes_diff == 0
++    }
++}
++
++fn diff_f32_bytes(a: &[f32], b: &[f32]) -> (usize, usize) {
++    assert_eq!(a.len(), b.len(), "slice length mismatch: {} vs {}", a.len(), b.len());
++    let mut diff = 0usize;
++    for (&x, &y) in a.iter().zip(b.iter()) {
++        let bx = x.to_le_bytes();
++        let by = y.to_le_bytes();
++        for i in 0..4 {
++            if bx[i] != by[i] {
++                diff += 1;
++            }
++        }
++    }
++    (a.len() * 4, diff)
++}
++
++/// Compares every byte of attention KV caches (K, V, idx_raw, idx_pooled), GDN states (`s` and
++/// `conv`) and PLE conv history between two `State` values.
++pub fn compare_state_bytes(a: &State, b: &State) -> StateByteDiff {
++    assert_eq!(a.toks, b.toks);
++    assert_eq!(a.pos, b.pos);
++    assert_eq!(a.next_pos, b.next_pos);
++    assert_eq!(a.attn.len(), b.attn.len());
++    assert_eq!(a.gdn.len(), b.gdn.len());
++
++    let (mut kv_chk, mut kv_diff) = (0usize, 0usize);
++    for (la, lb) in a.attn.iter().zip(&b.attn) {
++        if let (Some(ca), Some(cb)) = (la, lb) {
++            for (va, vb) in [
++                (&ca.k, &cb.k),
++                (&ca.v, &cb.v),
++                (&ca.idx_raw, &cb.idx_raw),
++                (&ca.idx_pooled, &cb.idx_pooled),
++            ] {
++                let (c, d) = diff_f32_bytes(va, vb);
++                kv_chk += c;
++                kv_diff += d;
++            }
++        }
++    }
++
++    let (mut gs_chk, mut gs_diff) = (0usize, 0usize);
++    let (mut gc_chk, mut gc_diff) = (0usize, 0usize);
++    for (ga, gb) in a.gdn.iter().zip(&b.gdn) {
++        if let (Some(sa), Some(sb)) = (ga, gb) {
++            let (c1, d1) = diff_f32_bytes(&sa.s, &sb.s);
++            let (c2, d2) = diff_f32_bytes(&sa.conv, &sb.conv);
++            gs_chk += c1;
++            gs_diff += d1;
++            gc_chk += c2;
++            gc_diff += d2;
++        }
++    }
++
++    let (ple_chk, ple_diff) = diff_f32_bytes(&a.ple_conv, &b.ple_conv);
++
++    StateByteDiff {
++        kv_bytes_checked: kv_chk,
++        kv_bytes_diff: kv_diff,
++        gdn_s_bytes_checked: gs_chk,
++        gdn_s_bytes_diff: gs_diff,
++        gdn_conv_bytes_checked: gc_chk,
++        gdn_conv_bytes_diff: gc_diff,
++        ple_bytes_checked: ple_chk,
++        ple_bytes_diff: ple_diff,
++    }
++}
++
++/// Two-level prefix cache simulator (L2 LRU host shelf + protected pinned `system+tools` slot).
++pub struct TwoLevelCache {
++    budget_bytes: usize,
++    shelf_limit: usize,
++    clock: u64,
++    pinned: Option<(StateSnapshot, u64)>,
++    shelf: Vec<(StateSnapshot, u64)>,
++}
++
++impl TwoLevelCache {
++    pub fn new(budget_bytes: usize, shelf_limit: usize) -> Self {
++        Self {
++            budget_bytes,
++            shelf_limit,
++            clock: 0,
++            pinned: None,
++            shelf: Vec::new(),
++        }
++    }
++
++    pub fn pin(&mut self, snap: StateSnapshot) -> bool {
++        let need = snap.total_bytes();
++        if need > self.budget_bytes / 2 {
++            return false;
++        }
++        let target_shelf = self.budget_bytes.saturating_sub(need);
++        while self.shelf_bytes() > target_shelf {
++            let Some(i) = (0..self.shelf.len()).min_by_key(|&i| self.shelf[i].1) else {
++                break;
++            };
++            self.shelf.remove(i);
++        }
++        self.clock += 1;
++        self.pinned = Some((snap, self.clock));
++        true
++    }
++
++    pub fn park_lru(&mut self, snap: StateSnapshot) -> bool {
++        let need = snap.total_bytes();
++        let avail = self.budget_bytes.saturating_sub(self.pinned_bytes());
++        if need > avail || self.shelf_limit == 0 {
++            return false;
++        }
++        while self.shelf.len() >= self.shelf_limit || self.shelf_bytes() + need > avail {
++            let Some(i) = (0..self.shelf.len()).min_by_key(|&i| self.shelf[i].1) else {
++                return false;
++            };
++            self.shelf.remove(i);
++        }
++        self.clock += 1;
++        self.shelf.push((snap, self.clock));
++        true
++    }
++
++    pub fn lookup(&mut self, prompt: &[u32]) -> Option<&StateSnapshot> {
++        let best_shelf = self
++            .shelf
++            .iter()
++            .enumerate()
++            .filter(|(_, (s, _))| {
++                s.toks.len() < prompt.len() && prompt[..s.toks.len()] == s.toks[..]
++            })
++            .max_by_key(|(_, (s, _))| s.toks.len())
++            .map(|(i, (s, _))| (i, s.toks.len()));
++
++        let pinned_len = self
++            .pinned
++            .as_ref()
++            .filter(|(s, _)| s.toks.len() < prompt.len() && prompt[..s.toks.len()] == s.toks[..])
++            .map(|(s, _)| s.toks.len());
++
++        if let Some(plen) = pinned_len {
++            if best_shelf.map_or(true, |(_, slen)| plen >= slen) {
++                self.clock += 1;
++                let entry = self.pinned.as_mut().unwrap();
++                entry.1 = self.clock;
++                return Some(&entry.0);
++            }
++        }
++        if let Some((i, _)) = best_shelf {
++            self.clock += 1;
++            self.shelf[i].1 = self.clock;
++            return Some(&self.shelf[i].0);
++        }
++        None
++    }
++
++    pub fn pinned_bytes(&self) -> usize {
++        self.pinned.as_ref().map_or(0, |(s, _)| s.total_bytes())
++    }
++
++    pub fn shelf_bytes(&self) -> usize {
++        self.shelf.iter().map(|(s, _)| s.total_bytes()).sum()
++    }
++
++    pub fn shelf_len(&self) -> usize {
++        self.shelf.len()
++    }
++
++    pub fn has_pinned(&self) -> bool {
++        self.pinned.is_some()
++    }
++}
+diff --git a/crates/reference/tests/prefix_cache.rs b/crates/reference/tests/prefix_cache.rs
+new file mode 100644
+index 0000000..6fe01af
+--- /dev/null
++++ b/crates/reference/tests/prefix_cache.rs
+@@ -0,0 +1,109 @@
++//! K-291 CPU/logic reference verification:
++//! Restoring a pinned `system+tools` prefix from the L2 host-RAM byte snapshot after L1 clobbering
++//! and LRU shelf churn produces a state (`attn` KV + `gdn` recurrent/conv + `ple_conv`) and final
++//! logits/h_nextn that are 100% BYTE-IDENTICAL to a cold prefill from scratch on the real SC117 model.
++
++use reference::prefix_cache::{StateSnapshot, TwoLevelCache, compare_state_bytes};
++use reference::{Logits, Opts, Reference, State, Trace, dump};
++
++#[test]
++fn restored_pinned_prefix_matches_cold_prefill_byte_for_byte() {
++    let mp = gguf::locate::model_path();
++    if !mp.exists() {
++        return eprintln!("model absent, skipped");
++    }
++    let w = model::Weights::open(&mp).unwrap();
++    let tok = tokenizer::Tokenizer::from_gguf(&w.model).unwrap();
++
++    // Realistic Qwen4 double-system (tools + system) prefix followed by distinct user turns
++    let sys_tools = "<|im_start|>system\n# Tools\n<tools>\n{\"name\":\"read_file\",\"parameters\":{\"path\":\"string\"}}\n</tools><|im_end|>\n<|im_start|>system\nYou are a precise Rust systems assistant.<|im_end|>\n";
++    let user_a = "<|im_start|>user\nExplain borrow checker rules briefly.<|im_end|>\n<|im_start|>assistant\n";
++    let user_b = "<|im_start|>user\nSum 17 and 25 in Rust.<|im_end|>\n<|im_start|>assistant\n";
++    let guest_c = "<|im_start|>user\nShort unrelated title query.<|im_end|>\n<|im_start|>assistant\n";
++
++    let pin_ids = tok.encode(sys_tools, true);
++    let prompt_a = tok.encode(&format!("{sys_tools}{user_a}"), true);
++    let prompt_b = tok.encode(&format!("{sys_tools}{user_b}"), true);
++    let prompt_c = tok.encode(guest_c, true);
++    let pin_len = pin_ids.len();
++    assert!(pin_len >= 20, "pin_len={pin_len}");
++    assert_eq!(&prompt_a[..pin_len], pin_ids.as_slice());
++    assert_eq!(&prompt_b[..pin_len], pin_ids.as_slice());
++
++    let r = Reference::new(&w, Opts::default());
++
++    // 1. Cold prefill of prompt_b from empty state
++    let mut cold_state = State::new(&w);
++    let cold_out = r.forward(&mut cold_state, &prompt_b, Logits::Last, &mut Trace::off());
++
++    // 2. Two-level prefix cache workflow:
++    //    - Prefill system+tools boundary, pin byte-serialized snapshot in L2 protected slot
++    //    - Continue with user_a in L1
++    //    - Run unrelated guest_c (clobbers L1) and churn L2 unprotected LRU shelf past its limit
++    let mut l1_state = State::new(&w);
++    let _ = r.forward(&mut l1_state, &prompt_a[..pin_len], Logits::None, &mut Trace::off());
++    let pin_snap = StateSnapshot::capture(&l1_state);
++    let snap_bytes = pin_snap.total_bytes();
++    let mut cache = TwoLevelCache::new(snap_bytes * 4, 2);
++    assert!(cache.pin(pin_snap.clone()), "pin must fit inside 50% protected budget");
++    assert!(cache.has_pinned());
++
++    // Continue request A on L1
++    let _ = r.forward(&mut l1_state, &prompt_a[pin_len..], Logits::None, &mut Trace::off());
++
++    // Unrelated guest C clobbers L1 and churns L2 LRU shelf (3 insertions into a 2-slot shelf)
++    l1_state = State::new(&w);
++    let _ = r.forward(&mut l1_state, &prompt_c, Logits::None, &mut Trace::off());
++    let guest_snap = StateSnapshot::capture(&l1_state);
++    for _ in 0..3 {
++        let _ = cache.park_lru(guest_snap.clone());
++    }
++    assert!(cache.has_pinned(), "LRU churn must never evict pinned system+tools slot");
++    assert!(cache.shelf_len() <= 2);
++
++    // 3. Request B hits the pinned L2 host-RAM snapshot, restores into dirty L1, and prefills only suffix
++    let hit = cache
++        .lookup(&prompt_b)
++        .expect("prompt_b must hit pinned system+tools snapshot")
++        .clone();
++    assert_eq!(hit.toks.len(), pin_len);
++
++    // Deliberately restore onto the dirty L1 state from guest_c
++    hit.restore(&mut l1_state);
++    let warm_out = r.forward(&mut l1_state, &prompt_b[pin_len..], Logits::Last, &mut Trace::off());
++
++    // 4. Byte-for-byte comparison of ALL KV caches, ALL 30 GDN states, PLE conv, logits & h_nextn
++    let diff = compare_state_bytes(&cold_state, &l1_state);
++    let kl = dump::kl_logits(&warm_out.logits, &cold_out.logits);
++    let ldiff = dump::diff(&warm_out.logits, &cold_out.logits);
++    let warm_h_last = &warm_out.h_nextn[warm_out.h_nextn.len() - 8192..];
++    let cold_h_last = &cold_out.h_nextn[cold_out.h_nextn.len() - 8192..];
++    let hdiff = dump::diff(warm_h_last, cold_h_last);
++
++    eprintln!(
++        "K-291 CPU reference byte parity (pin_len={pin_len}, suffix={}, total={}):\n\
++         \x20 KV bytes checked:       {:>10}  diff={}\n\
++         \x20 GDN s bytes checked:    {:>10}  diff={}\n\
++         \x20 GDN conv bytes checked: {:>10}  diff={}\n\
++         \x20 PLE conv bytes checked: {:>10}  diff={}\n\
++         \x20 L2 snapshot total bytes:{:>10}\n\
++         \x20 logits: {ldiff}; h_nextn max_abs={:.1e}; KL={kl:.1e}",
++        prompt_b.len() - pin_len,
++        prompt_b.len(),
++        diff.kv_bytes_checked,
++        diff.kv_bytes_diff,
++        diff.gdn_s_bytes_checked,
++        diff.gdn_s_bytes_diff,
++        diff.gdn_conv_bytes_checked,
++        diff.gdn_conv_bytes_diff,
++        diff.ple_bytes_checked,
++        diff.ple_bytes_diff,
++        snap_bytes,
++        hdiff.max_abs
++    );
++
++    assert!(diff.is_exact(), "state byte mismatch: {diff:?}");
++    assert_eq!(warm_out.logits, cold_out.logits, "logits not bit-identical");
++    assert_eq!(warm_h_last, cold_h_last, "last-token h_nextn not bit-identical");
++    assert_eq!(kl, 0.0);
++}
+diff --git a/crates/server/src/api/chat.rs b/crates/server/src/api/chat.rs
+index 46013e4..d5bce8a 100644
+--- a/crates/server/src/api/chat.rs
++++ b/crates/server/src/api/chat.rs
+@@ -108,6 +108,7 @@ async fn chat_inner(app: Arc<App>, body: Bytes) -> Result<Response, ApiError> {
+         tools,
+         call_seed,
+         spans,
++        pin_prefix,
+         ..
+     } = prep;
+     // the request is accepted: its spans are the tokenizer cache of the next one
+@@ -136,6 +137,7 @@ async fn chat_inner(app: Arc<App>, body: Bytes) -> Result<Response, ApiError> {
+             max_tokens: par.max_tokens,
+             sampling: par.sampling,
+             seed: par.seed,
++            pin_prefix,
+         },
+         sink: Box::new(ChatSink {
+             app: app.clone(),
+diff --git a/crates/server/src/api/prepare.rs b/crates/server/src/api/prepare.rs
+index 769d291..3354303 100644
+--- a/crates/server/src/api/prepare.rs
++++ b/crates/server/src/api/prepare.rs
+@@ -21,6 +21,8 @@ pub struct Prepared {
+     /// The tokenizer's span cache as this request would leave it: commit it once the request is
+     /// accepted (dropped, the cache stays as it was).
+     pub spans: Option<prompt_tokens::Pending>,
++    /// K-291: token length of leading `<|im_start|>system ... <|im_end|>` (system + tools) prefix.
++    pub pin_prefix: usize,
+ }
+ 
+ /// Renders the chat template for `req` (`messages`, `tools`, `reasoning_effort`) and tokenizes it.
+@@ -205,6 +207,11 @@ fn prepare_with(
+     } else {
+         images::expand(ids, images, &pads)?
+     };
++    let pin_prefix = if ids.is_empty() || !images.is_empty() {
++        0
++    } else {
++        system_tools_prefix_len(&prompt, &app.tok, &ids)
++    };
+     Ok(Prepared {
+         prompt,
+         ids,
+@@ -215,6 +222,7 @@ fn prepare_with(
+         tools: tools.as_ref().and_then(ToolTypes::from_tools),
+         call_seed,
+         spans: None,
++        pin_prefix,
+     })
+ }
+ 
+@@ -396,3 +404,76 @@ pub(super) fn chat_params(app: &App, req: &Value, p: &Prepared) -> Result<ChatPa
+             == Some(true),
+     })
+ }
++
++/// Byte end of all leading `<|im_start|>system ... <|im_end|>[\n]` blocks (tools + system prompt)
++/// in a rendered Qwen4 chat prompt, returning `0` if there is no leading system block or no turn
++/// follows it.
++pub fn system_tools_prefix_byte_end(prompt: &str) -> usize {
++    const SYS_START: &str = "<|im_start|>system";
++    const IM_END: &str = "<|im_end|>";
++    let mut off = 0usize;
++    let mut blocks = 0usize;
++    while prompt[off..].starts_with(SYS_START) {
++        let after_start = off + SYS_START.len();
++        // Require whitespace/newline or end marker right after "system" so we never match a weird role
++        let next_ch = prompt[after_start..].chars().next();
++        if !matches!(next_ch, Some('\n' | '\r' | ' ' | '<')) {
++            break;
++        }
++        let Some(rel_end) = prompt[after_start..].find(IM_END) else {
++            return 0;
++        };
++        off = after_start + rel_end + IM_END.len();
++        if prompt[off..].starts_with('\n') {
++            off += 1;
++        }
++        blocks += 1;
++    }
++    if blocks == 0 || off >= prompt.len() {
++        0
++    } else {
++        off
++    }
++}
++
++/// Token length of the leading `system+tools` prefix in `ids`, verified token-for-token against
++/// `tok.encode(&prompt[..byte_end], true)` (returns `0` on any mismatch or if it covers the end).
++pub fn system_tools_prefix_len(prompt: &str, tok: &tokenizer::Tokenizer, ids: &[u32]) -> usize {
++    let byte_end = system_tools_prefix_byte_end(prompt);
++    if byte_end == 0 {
++        return 0;
++    }
++    let prefix_ids = tok.encode(&prompt[..byte_end], true);
++    let n = prefix_ids.len();
++    if n > 0 && n < ids.len().saturating_sub(1) && ids[..n] == prefix_ids[..] {
++        n
++    } else {
++        0
++    }
++}
++
++#[cfg(test)]
++mod prefix_pin_tests {
++    use super::*;
++
++    #[test]
++    fn detects_single_and_double_system_tools_blocks() {
++        let single = "<|im_start|>system\nYou are helpful.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n";
++        let end = system_tools_prefix_byte_end(single);
++        assert_eq!(&single[..end], "<|im_start|>system\nYou are helpful.<|im_end|>\n");
++        assert!(single[end..].starts_with("<|im_start|>user"));
++
++        let tools_and_sys = "<|im_start|>system\n# Tools\n<tools>{}</tools><|im_end|>\n<|im_start|>system\nCore mandates.<|im_end|>\n<|im_start|>user\nFix bug<|im_end|>\n";
++        let end2 = system_tools_prefix_byte_end(tools_and_sys);
++        assert_eq!(
++            &tools_and_sys[..end2],
++            "<|im_start|>system\n# Tools\n<tools>{}</tools><|im_end|>\n<|im_start|>system\nCore mandates.<|im_end|>\n"
++        );
++        assert!(tools_and_sys[end2..].starts_with("<|im_start|>user"));
++
++        // No system block
++        assert_eq!(system_tools_prefix_byte_end("<|im_start|>user\nHi<|im_end|>\n"), 0);
++        // System-only prompt (nothing follows)
++        assert_eq!(system_tools_prefix_byte_end("<|im_start|>system\nOnly sys<|im_end|>\n"), 0);
++    }
++}
+diff --git a/crates/server/src/args.rs b/crates/server/src/args.rs
+index 11654d9..8e16cf6 100644
+--- a/crates/server/src/args.rs
++++ b/crates/server/src/args.rs
+@@ -8,7 +8,7 @@ amd-engine-server: Qwen4-35B-A3B (UD-IQ4_XS) on a Radeon RX 7900 XTX behind an O
+       [--device INDEX|NAME] [--list-devices]
+       [--mmproj FILE [--image-min-tokens 1024] [--image-max-tokens 1024] [--vision-reserve 256]]
+       [--idle-unload SECONDS] [--kv q8|f16] [--spec 2] [--margins 0.5,1[,m3] | --no-margins] [--call-margins 0.5,1,2 | --no-call-margins]
+-      [--suffix auto|K | --no-suffix] [--shortlist 40960] [--draft-vocab stock|q4x-pl|FILE] [--prefill f16|dense|split]
++      [--suffix auto|K | --no-suffix] [--shortlist 40960] [--draft-vocab stock|q4x-pl|FILE] [--prefix-cache-mb 0] [--prefill f16|dense|split]
+       [--round-log FILE]
+ 
+ Model and endpoint
+@@ -38,6 +38,7 @@ Generation (the defaults are the measured configuration)
+   --suffix auto|K      draft from an earlier occurrence of the last K tokens (auto); --no-suffix: never
+   --shortlist N        size of the draft vocabulary (40960)
+   --draft-vocab SPEC   draft shortlist source: stock (default), q4x-pl, or .u32 file
++  --prefix-cache-mb N  two-level VRAM+RAM prefix cache budget in MiB with system+tools pinning (0 = off)
+   --prefill FORMAT     number format of the prompt pass: f16, dense or split (f16)
+   --round-log FILE     append one JSON line per generation round to FILE
+ 
+@@ -48,6 +49,7 @@ Environment
+   AMD_ENGINE_MODEL     path of the model's first shard (see --model)
+   AMD_ENGINE_DEVICE    the card to open (see --device)
+   AMD_ENGINE_DRAFT_VOCAB  draft shortlist source (see --draft-vocab; unset = stock)
++  AMD_ENGINE_PREFIX_CACHE_MB  L2 host-RAM prefix cache budget in MiB (see --prefix-cache-mb; 0 = off)
+   PF_MAX_TOK           prompt tokens per prefill chunk, a multiple of 64 up to 2048 (1024);
+                        2048 is faster on a long prompt and needs more VRAM
+ 
+@@ -55,7 +57,7 @@ The model is opened at start and loaded into VRAM by the first chat request.
+ ";
+ 
+ /// Options that take a value.
+-const VALUES: [&str; 19] = [
++const VALUES: [&str; 20] = [
+     "--model",
+     "--host",
+     "--port",
+@@ -66,6 +68,7 @@ const VALUES: [&str; 19] = [
+     "--call-margins",
+     "--shortlist",
+     "--draft-vocab",
++    "--prefix-cache-mb",
+     "--idle-unload",
+     "--round-log",
+     "--suffix",
+diff --git a/crates/server/src/engine_worker.rs b/crates/server/src/engine_worker.rs
+index c6eff2c..96176f7 100644
+--- a/crates/server/src/engine_worker.rs
++++ b/crates/server/src/engine_worker.rs
+@@ -47,6 +47,8 @@ pub struct Options {
+     pub shortlist: usize,
+     /// Opt-in draft shortlist source (K-285). `None` = stock `sc117` (`data/draft_vocab.u32`).
+     pub draft_vocab: Option<DraftVocab>,
++    /// Opt-in K-291 two-level VRAM + Host RAM prefix cache budget in MiB (`0` = off = stock `sc117`).
++    pub prefix_cache_mb: u64,
+     /// Free the card after this long without a request (`None` = keep the model loaded).
+     pub idle: Option<Duration>,
+     /// Bytes that must stay free in each heap on top of the weights when loading.
+@@ -68,6 +70,7 @@ impl Options {
+             suffix: None,
+             shortlist: 40960,
+             draft_vocab: None,
++            prefix_cache_mb: 0,
+             idle: None,
+             reserve: 1 << 30,
+             round_log: None,
+@@ -197,7 +200,11 @@ fn serve(
+             Err(e) => result = Err(e),
+         }
+     }
+-    let mut sess = Session::default();
++    let mut sess = if opt.prefix_cache_mb > 0 {
++        Session::with_prefix_cache(spec::PrefixCacheConfig::from_mib(opt.prefix_cache_mb))
++    } else {
++        Session::default()
++    };
+     let mut load_s = t_load.elapsed().as_secs_f64();
+     // TODO B6: a log that cannot be opened is reported, not fatal
+     let mut round_log = opt.round_log.as_ref().and_then(|p| {
+@@ -270,18 +277,26 @@ fn serve(
+         let mut cold = Session::default();
+         let t_req = std::time::Instant::now();
+         let (mut cold_parked, mut cold_park_s) = (false, 0.0);
++        let park_slots = if opt.prefix_cache_mb > 0 {
++            spec::PrefixCacheConfig::from_mib(opt.prefix_cache_mb).park_slots
++        } else {
++            spec::Config::PARK
++        };
+         let (session, ckpt_every, ckpt_gen, park) = if req.cache_prompt {
++            if opt.prefix_cache_mb > 0 {
++                sess.set_pin_prefix(req.pin_prefix);
++            }
+             (
+                 &mut sess,
+                 spec::Config::CKPT_EVERY,
+                 spec::Config::CKPT_GEN,
+-                spec::Config::PARK,
++                park_slots,
+             )
+         } else {
+             // This request resets the decoder: park the live sequence first so a later
+             // cache_prompt:true request resumes it instead of re-prefilling (SWAP_MIN gate inside).
+             let t = Instant::now();
+-            cold_parked = sess.park_live(&mut dec, spec::Config::PARK);
++            cold_parked = sess.park_live(&mut dec, park_slots);
+             cold_park_s = t.elapsed().as_secs_f64();
+             sess.clear();
+             (&mut cold, 0, 0, 0)
+@@ -368,6 +383,8 @@ fn serve(
+                     parked: s.parked || cold_parked,
+                     unparked: s.unparked,
+                     swap_s: s.swap_s + cold_park_s,
++                    pinned_hit: s.pinned_hit,
++                    pinned_saved: s.pinned_saved,
+                 }));
+                 load_s = 0.0;
+             }
+diff --git a/crates/server/src/main.rs b/crates/server/src/main.rs
+index 11b68d2..56b7168 100644
+--- a/crates/server/src/main.rs
++++ b/crates/server/src/main.rs
+@@ -133,6 +133,18 @@ fn main() {
+             }
+         };
+     }
++    let prefix_cache_spec = arg("--prefix-cache-mb")
++        .or_else(|| std::env::var("AMD_ENGINE_PREFIX_CACHE_MB").ok())
++        .filter(|s| !s.is_empty());
++    if let Some(s) = prefix_cache_spec {
++        let mib: u64 = s
++            .parse()
++            .unwrap_or_else(|_| die("--prefix-cache-mb: MiB (0 or 256..=131072)".into()));
++        if mib != 0 && !(256..=131072).contains(&mib) {
++            die("--prefix-cache-mb: 0 (off) or 256..=131072 MiB".into());
++        }
++        opt.prefix_cache_mb = mib;
++    }
+     opt.idle = arg("--idle-unload").map(|s| {
+         Duration::from_secs(
+             s.parse()
+@@ -260,6 +272,7 @@ fn main() {
+         "call_margins": opt.suffix.and_then(|p| p.call_depth).and_then(|d| d.margins()),
+         "shortlist": opt.shortlist,
+         "draft_vocab": opt.draft_vocab.as_ref().map(|v| v.label()).unwrap_or("stock"),
++        "prefix_cache_mb": opt.prefix_cache_mb,
+         "prefill_chunk_tokens": engine::decode::pf_max(),
+         "prefill_format": engine::decode::prefill_format().name(),
+         "prefill_scratch_bytes": engine::decode::Decoder::prefill_plan_bytes(opt.ctx),
+diff --git a/crates/server/src/worker.rs b/crates/server/src/worker.rs
+index d75106d..a1c87a8 100644
+--- a/crates/server/src/worker.rs
++++ b/crates/server/src/worker.rs
+@@ -62,6 +62,8 @@ pub struct GenRequest {
+     pub sampling: Sampling,
+     /// `None`: a different stream every request.
+     pub seed: Option<u32>,
++    /// K-291: token length of leading system+tools prefix to pin (`0` = none).
++    pub pin_prefix: usize,
+ }
+ 
+ #[derive(Default, Clone, Debug)]
+@@ -101,6 +103,9 @@ pub struct GenStats {
+     pub parked: bool,
+     pub unparked: bool,
+     pub swap_s: f64,
++    /// K-291: hit / saved the pinned system+tools prefix in L2 host RAM.
++    pub pinned_hit: bool,
++    pub pinned_saved: bool,
+ }
+ 
+ #[derive(Debug, Clone)]
+diff --git a/crates/server/tests/http.rs b/crates/server/tests/http.rs
+index 59b80f1..a19fc8b 100644
+--- a/crates/server/tests/http.rs
++++ b/crates/server/tests/http.rs
+@@ -156,6 +156,8 @@ fn rig_with(
+                 parked: false,
+                 unparked: true,
+                 swap_s: 0.002,
++                pinned_hit: false,
++                pinned_saved: false,
+             }));
+         }
+     });
+-- 
+2.43.0
+

@@ -1,0 +1,557 @@
+From b97e583ad2ff217cb8f9453c5665a34ff7685371 Mon Sep 17 00:00:00 2001
+From: jarojarojaro-jaro <jarojarojaro-jaro@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 14:40:24 +0000
+Subject: [PATCH 11/14] Add AMD_ENGINE_MVR_IQ_FAST=1 (W16 wide loads,
+ branchless sign-XOR, AHEAD=2, tuned rpg for mvr_iq*)
+
+---
+ crates/engine/src/matvec/rows.rs    |  20 ++++
+ kernels/inc/mvr_iq_2048_fast.glsl   |  76 ++++++++++++
+ kernels/inc/mvr_iq_512_fast.glsl    |  68 +++++++++++
+ kernels/inc/mvr_iq_fast_common.glsl | 174 ++++++++++++++++++++++++++++
+ kernels/mvr_iq2_s_2048_fast.comp    |   7 ++
+ kernels/mvr_iq2_s_512_fast.comp     |   7 ++
+ kernels/mvr_iq2_xs_2048_fast.comp   |   7 ++
+ kernels/mvr_iq2_xs_512_fast.comp    |   7 ++
+ kernels/mvr_iq2_xxs_2048_fast.comp  |   7 ++
+ kernels/mvr_iq2_xxs_512_fast.comp   |   7 ++
+ kernels/mvr_iq3_s_2048_fast.comp    |   7 ++
+ kernels/mvr_iq3_s_512_fast.comp     |   7 ++
+ kernels/mvr_iq3_xxs_2048_fast.comp  |   7 ++
+ kernels/mvr_iq3_xxs_512_fast.comp   |   7 ++
+ 14 files changed, 408 insertions(+)
+ create mode 100644 kernels/inc/mvr_iq_2048_fast.glsl
+ create mode 100644 kernels/inc/mvr_iq_512_fast.glsl
+ create mode 100644 kernels/inc/mvr_iq_fast_common.glsl
+ create mode 100644 kernels/mvr_iq2_s_2048_fast.comp
+ create mode 100644 kernels/mvr_iq2_s_512_fast.comp
+ create mode 100644 kernels/mvr_iq2_xs_2048_fast.comp
+ create mode 100644 kernels/mvr_iq2_xs_512_fast.comp
+ create mode 100644 kernels/mvr_iq2_xxs_2048_fast.comp
+ create mode 100644 kernels/mvr_iq2_xxs_512_fast.comp
+ create mode 100644 kernels/mvr_iq3_s_2048_fast.comp
+ create mode 100644 kernels/mvr_iq3_s_512_fast.comp
+ create mode 100644 kernels/mvr_iq3_xxs_2048_fast.comp
+ create mode 100644 kernels/mvr_iq3_xxs_512_fast.comp
+
+diff --git a/crates/engine/src/matvec/rows.rs b/crates/engine/src/matvec/rows.rs
+index d350d2d..63827e7 100644
+--- a/crates/engine/src/matvec/rows.rs
++++ b/crates/engine/src/matvec/rows.rs
+@@ -64,6 +64,9 @@ pub struct Shapes {
+     /// The lanes must divide the own form's lanes.
+     pub narrow: [Option<Rule>; 4],
+     pub narrow_cols: u32,
++    /// `AMD_ENGINE_MVR_IQ_FAST=1` (opt-in, default off): W16 wide loads + branchless sign-XOR + AHEAD=2 + tuned rpg for SC117 mvr_iq*.
++    pub mvr_iq_fast: bool,
++    pub mvr_iq_rpg: [u32; 2],
+ }
+ 
+ /// The default of [`Shapes::narrow`] (TODO K5, second run: −1.1 … −2.0 % of a 4-column window; `attn_q` 16 →
+@@ -154,6 +157,8 @@ impl Shapes {
+         rules: [None; 8],
+         narrow: NARROW,
+         narrow_cols: 4,
++        mvr_iq_fast: false,
++        mvr_iq_rpg: [64, 256],
+     };
+ 
+     /// The defaults with the environment's overrides, read once per process.
+@@ -190,6 +195,11 @@ impl Shapes {
+                 rules: parse_rules(&std::env::var("MV_RULES").unwrap_or_default()),
+                 narrow: std::env::var("MV_NARROW").map_or(d.narrow, |v| parse_rules(&v)),
+                 narrow_cols: env_u32("MV_NARROW_COLS").unwrap_or(d.narrow_cols),
++                mvr_iq_fast: std::env::var("AMD_ENGINE_MVR_IQ_FAST").as_deref() == Ok("1"),
++                mvr_iq_rpg: [
++                    env_u32("MVR_IQ_RPG_2048").unwrap_or(d.mvr_iq_rpg[0]),
++                    env_u32("MVR_IQ_RPG_512").unwrap_or(d.mvr_iq_rpg[1]),
++                ],
+             };
+             s.check();
+             s
+@@ -276,6 +286,16 @@ impl Shapes {
+                 self.mvr_rpg[1],
+                 self.mvr_q4b as u32,
+             )),
++            (GgmlType::IQ3_S, 2048) if rows >= 64 && !self.dedup && self.mvr_iq_fast => Some(("mvr_iq3_s_2048_fast", kernels::MVR_IQ3_S_2048_FAST, self.mvr_iq_rpg[0], 2)),
++            (GgmlType::IQ3_S, 512) if rows >= 64 && !self.dedup && self.mvr_iq_fast => Some(("mvr_iq3_s_512_fast", kernels::MVR_IQ3_S_512_FAST, self.mvr_iq_rpg[1], 3)),
++            (GgmlType::IQ3_XXS, 2048) if rows >= 64 && !self.dedup && self.mvr_iq_fast => Some(("mvr_iq3_xxs_2048_fast", kernels::MVR_IQ3_XXS_2048_FAST, self.mvr_iq_rpg[0], 2)),
++            (GgmlType::IQ3_XXS, 512) if rows >= 64 && !self.dedup && self.mvr_iq_fast => Some(("mvr_iq3_xxs_512_fast", kernels::MVR_IQ3_XXS_512_FAST, self.mvr_iq_rpg[1], 3)),
++            (GgmlType::IQ2_S, 2048) if rows >= 64 && !self.dedup && self.mvr_iq_fast => Some(("mvr_iq2_s_2048_fast", kernels::MVR_IQ2_S_2048_FAST, self.mvr_iq_rpg[0], 2)),
++            (GgmlType::IQ2_S, 512) if rows >= 64 && !self.dedup && self.mvr_iq_fast => Some(("mvr_iq2_s_512_fast", kernels::MVR_IQ2_S_512_FAST, self.mvr_iq_rpg[1], 3)),
++            (GgmlType::IQ2_XS, 2048) if rows >= 64 && !self.dedup && self.mvr_iq_fast => Some(("mvr_iq2_xs_2048_fast", kernels::MVR_IQ2_XS_2048_FAST, self.mvr_iq_rpg[0], 2)),
++            (GgmlType::IQ2_XS, 512) if rows >= 64 && !self.dedup && self.mvr_iq_fast => Some(("mvr_iq2_xs_512_fast", kernels::MVR_IQ2_XS_512_FAST, self.mvr_iq_rpg[1], 3)),
++            (GgmlType::IQ2_XXS, 2048) if rows >= 64 && !self.dedup && self.mvr_iq_fast => Some(("mvr_iq2_xxs_2048_fast", kernels::MVR_IQ2_XXS_2048_FAST, self.mvr_iq_rpg[0], 2)),
++            (GgmlType::IQ2_XXS, 512) if rows >= 64 && !self.dedup && self.mvr_iq_fast => Some(("mvr_iq2_xxs_512_fast", kernels::MVR_IQ2_XXS_512_FAST, self.mvr_iq_rpg[1], 3)),
+             (GgmlType::IQ3_S, 2048) if rows >= 64 && !self.dedup => Some(("mvr_iq3_s_2048", kernels::MVR_IQ3_S_2048, self.mvr_rpg[0], 0)),
+             (GgmlType::IQ3_S, 512) if rows >= 64 && !self.dedup => Some(("mvr_iq3_s_512", kernels::MVR_IQ3_S_512, self.mvr_rpg[1], 1)),
+             (GgmlType::IQ3_XXS, 2048) if rows >= 64 && !self.dedup => Some(("mvr_iq3_xxs_2048", kernels::MVR_IQ3_XXS_2048, self.mvr_rpg[0], 0)),
+diff --git a/kernels/inc/mvr_iq_2048_fast.glsl b/kernels/inc/mvr_iq_2048_fast.glsl
+new file mode 100644
+index 0000000..a0572d0
+--- /dev/null
++++ b/kernels/inc/mvr_iq_2048_fast.glsl
+@@ -0,0 +1,76 @@
++#include "common.glsl"
++#include "iq_lut.glsl"
++#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
++#extension GL_KHR_shader_subgroup_shuffle : require
++// Fast rows-walking routed expert kernel for K = 2048 with W16 loads, branchless sign-XOR, AHEAD=2.
++#define ITER_MAX 32u
++layout(constant_id = 0) const uint NCOL = 1u;
++layout(constant_id = 1) const uint FORM = 0u;
++layout(constant_id = 2) const uint AHEAD = 2u;
++layout(local_size_x = 256) in;
++layout(push_constant, scalar) uniform P {
++    uint64_t w;
++    uint64_t x;
++    uint64_t y;
++    uint row_bytes;
++    uint units;
++    uint rows;
++    uint x_div;
++    uint64_t ids;
++    uint64_t w_stride;
++    uint x_stride;
++    uint y_stride;
++    uint x_col;
++    uint y_col;
++    uint64_t lut;
++} p;
++layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer XV4 { vec4 v[]; };
++shared float pw[ITER_MAX * 8];
++shared uint iq_lds[IQ_LUT_WORDS];
++#include "mvr_iq_fast_common.glsl"
++
++void main() {
++    uint t = gl_LocalInvocationIndex;
++    W32 lsrc = W32(p.lut + IQ_LUT_OFF);
++    for (uint i = t; i < IQ_LUT_WORDS; i += 256u) iq_lds[i] = lsrc.v[i];
++
++    uint bslot = gl_WorkGroupID.y;
++    uint e = p.ids != 0ul ? U32Buf(p.ids).v[bslot] : bslot;
++    uint sbk = t & 63u, stream = t >> 6, wave = t >> 5;
++    vec4 xr[8];
++    uint64_t xa = p.x + uint64_t(4u * (bslot / max(p.x_div, 1u)) * p.x_stride);
++    [[unroll]] for (uint g = 0u; g < 8u; g++) xr[g] = XV4(xa).v[8u * sbk + g];
++
++    barrier();
++
++    uint rpg = (p.rows + gl_NumWorkGroups.x - 1u) / gl_NumWorkGroups.x;
++    uint r0 = gl_WorkGroupID.x * rpg, rend = min(p.rows, r0 + rpg);
++    uint iters = (rpg + 3u) / 4u;
++    uint sb = sbk >> 3, is = sbk & 7u;
++    uint64_t wa = p.w + uint64_t(e) * p.w_stride + uint64_t(IQ_BLK_BYTES * sb);
++
++    for (uint i0 = 0u; i0 < iters; i0 += 2u) {
++        uint row0 = r0 + stream + 4u * i0;
++        uint row1 = row0 + 4u;
++        uint rc0 = min(row0, p.rows - 1u);
++        uint rc1 = min(row1, p.rows - 1u);
++        IqRaw raw0 = iq_load_sub32(wa + uint64_t(rc0) * uint64_t(p.row_bytes), is);
++        IqRaw raw1 = iq_load_sub32(wa + uint64_t(rc1) * uint64_t(p.row_bytes), is);
++
++        float v0 = row0 < rend ? iq_eval_sub32(raw0, is, xr) : 0.0;
++        for (uint o = 16u; o > 0u; o >>= 1u) v0 += subgroupShuffleXor(v0, o);
++        if ((t & 31u) == 0u) pw[i0 * 8u + wave] = v0;
++
++        if (i0 + 1u < iters) {
++            float v1 = row1 < rend ? iq_eval_sub32(raw1, is, xr) : 0.0;
++            for (uint o = 16u; o > 0u; o >>= 1u) v1 += subgroupShuffleXor(v1, o);
++            if ((t & 31u) == 0u) pw[(i0 + 1u) * 8u + wave] = v1;
++        }
++    }
++    barrier();
++    uint row = r0 + t;
++    if (row < rend) {
++        uint off = (t / 4u) * 8u + 2u * (t & 3u);
++        F32Buf(p.y).v[bslot * p.y_stride + row] = pw[off] + pw[off + 1u];
++    }
++}
+diff --git a/kernels/inc/mvr_iq_512_fast.glsl b/kernels/inc/mvr_iq_512_fast.glsl
+new file mode 100644
+index 0000000..9a23493
+--- /dev/null
++++ b/kernels/inc/mvr_iq_512_fast.glsl
+@@ -0,0 +1,68 @@
++#include "common.glsl"
++#include "iq_lut.glsl"
++#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
++#extension GL_KHR_shader_subgroup_shuffle : require
++// Fast rows-walking routed expert kernel for K = 512 with W16 loads, branchless sign-XOR, AHEAD=2.
++layout(constant_id = 0) const uint NCOL = 1u;
++layout(constant_id = 1) const uint FORM = 0u;
++layout(constant_id = 2) const uint AHEAD = 2u;
++layout(local_size_x = 256) in;
++layout(push_constant, scalar) uniform P {
++    uint64_t w;
++    uint64_t x;
++    uint64_t y;
++    uint row_bytes;
++    uint units;
++    uint rows;
++    uint x_div;
++    uint64_t ids;
++    uint64_t w_stride;
++    uint x_stride;
++    uint y_stride;
++    uint x_col;
++    uint y_col;
++    uint64_t lut;
++} p;
++layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer XV4 { vec4 v[]; };
++shared uint iq_lds[IQ_LUT_WORDS];
++#include "mvr_iq_fast_common.glsl"
++
++void main() {
++    uint t = gl_LocalInvocationIndex;
++    W32 lsrc = W32(p.lut + IQ_LUT_OFF);
++    for (uint i = t; i < IQ_LUT_WORDS; i += 256u) iq_lds[i] = lsrc.v[i];
++
++    uint bslot = gl_WorkGroupID.y;
++    uint e = p.ids != 0ul ? U32Buf(p.ids).v[bslot] : bslot;
++    uint j16 = t & 15u, stream = t >> 4;
++    vec4 xr[8];
++    uint64_t xa = p.x + uint64_t(4u * (bslot / max(p.x_div, 1u)) * p.x_stride);
++    [[unroll]] for (uint g = 0u; g < 8u; g++) xr[g] = XV4(xa).v[8u * j16 + g];
++
++    barrier();
++
++    uint rpg = (p.rows + gl_NumWorkGroups.x - 1u) / gl_NumWorkGroups.x;
++    uint r0 = gl_WorkGroupID.x * rpg, rend = min(p.rows, r0 + rpg);
++    uint iters = (rpg + 15u) / 16u;
++    uint sb = j16 >> 3, is = j16 & 7u;
++    uint64_t wa = p.w + uint64_t(e) * p.w_stride + uint64_t(IQ_BLK_BYTES * sb);
++
++    for (uint i0 = 0u; i0 < iters; i0 += 2u) {
++        uint row0 = r0 + stream + 16u * i0;
++        uint row1 = row0 + 16u;
++        uint rc0 = min(row0, p.rows - 1u);
++        uint rc1 = min(row1, p.rows - 1u);
++        IqRaw raw0 = iq_load_sub32(wa + uint64_t(rc0) * uint64_t(p.row_bytes), is);
++        IqRaw raw1 = iq_load_sub32(wa + uint64_t(rc1) * uint64_t(p.row_bytes), is);
++
++        float v0 = row0 < rend ? iq_eval_sub32(raw0, is, xr) : 0.0;
++        for (uint o = 8u; o > 0u; o >>= 1u) v0 += subgroupShuffleXor(v0, o);
++        if (j16 == 0u && row0 < rend) F32Buf(p.y).v[bslot * p.y_stride + row0] = v0;
++
++        if (i0 + 1u < iters) {
++            float v1 = row1 < rend ? iq_eval_sub32(raw1, is, xr) : 0.0;
++            for (uint o = 8u; o > 0u; o >>= 1u) v1 += subgroupShuffleXor(v1, o);
++            if (j16 == 0u && row1 < rend) F32Buf(p.y).v[bslot * p.y_stride + row1] = v1;
++        }
++    }
++}
+diff --git a/kernels/inc/mvr_iq_fast_common.glsl b/kernels/inc/mvr_iq_fast_common.glsl
+new file mode 100644
+index 0000000..7b12b2d
+--- /dev/null
++++ b/kernels/inc/mvr_iq_fast_common.glsl
+@@ -0,0 +1,174 @@
++// Shared helpers for fast W16 + branchless-sign + AHEAD=2 routed IQ kernels (AMD_ENGINE_MVR_IQ_FAST=1).
++#ifndef MVR_IQ_FAST_COMMON_GLSL
++#define MVR_IQ_FAST_COMMON_GLSL
++
++// Bit-exact IEEE-754 branchless sign flip: float(b) * (sign ? -1.0 : 1.0) == xor sign bit.
++vec4 iq_unpack_signed4_fast(uint g, uint s4) {
++    return vec4(
++        uintBitsToFloat(floatBitsToUint(float(g & 255u)) ^ ((s4 & 1u) << 31)),
++        uintBitsToFloat(floatBitsToUint(float((g >> 8) & 255u)) ^ ((s4 & 2u) << 30)),
++        uintBitsToFloat(floatBitsToUint(float((g >> 16) & 255u)) ^ ((s4 & 4u) << 29)),
++        uintBitsToFloat(floatBitsToUint(float(g >> 24)) ^ ((s4 & 8u) << 28))
++    );
++}
++
++#if IQ_KIND == 1 // IQ3_S (110 B = 55 u16)
++struct IqRaw { uint d; uint q0; uint q1; uint q2; uint q3; uint qh; uint s0; uint s1; uint sc; };
++IqRaw iq_load_sub32(uint64_t addr, uint is) {
++    W16 w = W16(addr);
++    IqRaw r;
++    r.d  = uint(w.v[0]);
++    uint qi = 1u + 4u * is;
++    r.q0 = uint(w.v[qi]);
++    r.q1 = uint(w.v[qi + 1u]);
++    r.q2 = uint(w.v[qi + 2u]);
++    r.q3 = uint(w.v[qi + 3u]);
++    r.qh = uint(w.v[33u + (is >> 1)]);
++    uint si = 37u + 2u * is;
++    r.s0 = uint(w.v[si]);
++    r.s1 = uint(w.v[si + 1u]);
++    r.sc = uint(w.v[53u + (is >> 2)]);
++    return r;
++}
++float iq_eval_sub32(IqRaw r, uint is, vec4 xr[8]) {
++    float d = unpackHalf2x16(r.d).x;
++    uint sc = (r.sc >> (4u * (is & 3u))) & 15u;
++    float db = d * float(1u + 2u * sc);
++    uint qh = (r.qh >> (8u * (is & 1u))) & 255u;
++    uint s32 = r.s0 | (r.s1 << 16);
++    uint qw[4] = uint[4](r.q0, r.q1, r.q2, r.q3);
++    float sm = 0.0;
++    [[unroll]] for (uint j = 0u; j < 4u; j++) {
++        uint l0 = 2u * j, l1 = l0 + 1u;
++        uint g0 = (qw[j] & 255u) | ((qh << (8u - l0)) & 256u);
++        uint g1 = (qw[j] >> 8)   | ((qh << (8u - l1)) & 256u);
++        sm += dot(iq_unpack_signed4_fast(iq_lds[g0], (s32 >> (4u * l0)) & 15u), xr[l0]);
++        sm += dot(iq_unpack_signed4_fast(iq_lds[g1], (s32 >> (4u * l1)) & 15u), xr[l1]);
++    }
++    return db * sm;
++}
++#elif IQ_KIND == 2 // IQ3_XXS (98 B = 49 u16)
++struct IqRaw { uint d; uint q0; uint q1; uint q2; uint q3; uint ss0; uint ss1; };
++IqRaw iq_load_sub32(uint64_t addr, uint is) {
++    W16 w = W16(addr);
++    IqRaw r;
++    r.d   = uint(w.v[0]);
++    uint qi = 1u + 4u * is;
++    r.q0  = uint(w.v[qi]);
++    r.q1  = uint(w.v[qi + 1u]);
++    r.q2  = uint(w.v[qi + 2u]);
++    r.q3  = uint(w.v[qi + 3u]);
++    r.ss0 = uint(w.v[33u + 2u * is]);
++    r.ss1 = uint(w.v[34u + 2u * is]);
++    return r;
++}
++float iq_eval_sub32(IqRaw r, uint is, vec4 xr[8]) {
++    float d = unpackHalf2x16(r.d).x;
++    uint ss = r.ss0 | (r.ss1 << 16);
++    float db = d * (0.5 + float(ss >> 28)) * 0.5;
++    uint qw[4] = uint[4](r.q0, r.q1, r.q2, r.q3);
++    float sm = 0.0;
++    [[unroll]] for (uint l = 0u; l < 4u; l++) {
++        uint sign7 = bitfieldExtract(ss, 7 * int(l), 7);
++        uint sign8 = sign7 | ((uint(bitCount(sign7)) & 1u) << 7);
++        uint qs0 = qw[l] & 255u;
++        uint qs1 = qw[l] >> 8;
++        sm += dot(iq_unpack_signed4_fast(iq_lds[qs0], sign8 & 15u), xr[2u * l])
++            + dot(iq_unpack_signed4_fast(iq_lds[qs1], sign8 >> 4), xr[2u * l + 1u]);
++    }
++    return db * sm;
++}
++#elif IQ_KIND == 3 // IQ2_S (82 B = 41 u16)
++struct IqRaw { uint d; uint q0; uint q1; uint s0; uint s1; uint qh; uint sc; };
++IqRaw iq_load_sub32(uint64_t addr, uint is) {
++    W16 w = W16(addr);
++    IqRaw r;
++    r.d  = uint(w.v[0]);
++    r.q0 = uint(w.v[1u + 2u * is]);
++    r.q1 = uint(w.v[2u + 2u * is]);
++    r.s0 = uint(w.v[17u + 2u * is]);
++    r.s1 = uint(w.v[18u + 2u * is]);
++    r.qh = uint(w.v[33u + (is >> 1)]);
++    r.sc = uint(w.v[37u + (is >> 1)]);
++    return r;
++}
++float iq_eval_sub32(IqRaw r, uint is, vec4 xr[8]) {
++    float d = unpackHalf2x16(r.d).x;
++    uint scb = (r.sc >> (8u * (is & 1u))) & 255u;
++    float db0 = d * (0.5 + float(scb & 15u)) * 0.25;
++    float db1 = d * (0.5 + float(scb >> 4)) * 0.25;
++    uint qh = (r.qh >> (8u * (is & 1u))) & 255u;
++    uint q32 = r.q0 | (r.q1 << 16);
++    uint s32 = r.s0 | (r.s1 << 16);
++    float sm0 = 0.0, sm1 = 0.0;
++    [[unroll]] for (uint l = 0u; l < 4u; l++) {
++        uint gidx = ((q32 >> (8u * l)) & 255u) | ((qh << (8u - 2u * l)) & 0x300u);
++        uint sign8 = (s32 >> (8u * l)) & 255u;
++        float dd = dot(iq_unpack_signed4_fast(iq_lds[2u * gidx], sign8 & 15u), xr[2u * l])
++                 + dot(iq_unpack_signed4_fast(iq_lds[2u * gidx + 1u], sign8 >> 4), xr[2u * l + 1u]);
++        if (l < 2u) sm0 += dd; else sm1 += dd;
++    }
++    return db0 * sm0 + db1 * sm1;
++}
++#elif IQ_KIND == 4 // IQ2_XS (74 B = 37 u16)
++struct IqRaw { uint d; uint q0; uint q1; uint q2; uint q3; uint sc; };
++IqRaw iq_load_sub32(uint64_t addr, uint is) {
++    W16 w = W16(addr);
++    IqRaw r;
++    r.d  = uint(w.v[0]);
++    uint qi = 1u + 4u * is;
++    r.q0 = uint(w.v[qi]);
++    r.q1 = uint(w.v[qi + 1u]);
++    r.q2 = uint(w.v[qi + 2u]);
++    r.q3 = uint(w.v[qi + 3u]);
++    r.sc = uint(w.v[33u + (is >> 1)]);
++    return r;
++}
++float iq_eval_sub32(IqRaw r, uint is, vec4 xr[8]) {
++    float d = unpackHalf2x16(r.d).x;
++    uint scb = (r.sc >> (8u * (is & 1u))) & 255u;
++    float db0 = d * (0.5 + float(scb & 15u)) * 0.25;
++    float db1 = d * (0.5 + float(scb >> 4)) * 0.25;
++    uint qw[4] = uint[4](r.q0, r.q1, r.q2, r.q3);
++    float sm0 = 0.0, sm1 = 0.0;
++    [[unroll]] for (uint l = 0u; l < 4u; l++) {
++        uint q = qw[l];
++        uint sign7 = q >> 9;
++        uint sign8 = sign7 | ((uint(bitCount(sign7)) & 1u) << 7);
++        uint gidx = q & 511u;
++        float dd = dot(iq_unpack_signed4_fast(iq_lds[2u * gidx], sign8 & 15u), xr[2u * l])
++                 + dot(iq_unpack_signed4_fast(iq_lds[2u * gidx + 1u], sign8 >> 4), xr[2u * l + 1u]);
++        if (l < 2u) sm0 += dd; else sm1 += dd;
++    }
++    return db0 * sm0 + db1 * sm1;
++}
++#elif IQ_KIND == 5 // IQ2_XXS (66 B = 33 u16)
++struct IqRaw { uint d; uint q0; uint q1; uint ss0; uint ss1; };
++IqRaw iq_load_sub32(uint64_t addr, uint is) {
++    W16 w = W16(addr);
++    IqRaw r;
++    r.d   = uint(w.v[0]);
++    uint qi = 1u + 4u * is;
++    r.q0  = uint(w.v[qi]);
++    r.q1  = uint(w.v[qi + 1u]);
++    r.ss0 = uint(w.v[qi + 2u]);
++    r.ss1 = uint(w.v[qi + 3u]);
++    return r;
++}
++float iq_eval_sub32(IqRaw r, uint is, vec4 xr[8]) {
++    float d = unpackHalf2x16(r.d).x;
++    uint ss = r.ss0 | (r.ss1 << 16);
++    float db = d * (0.5 + float(ss >> 28)) * 0.25;
++    uint q32 = r.q0 | (r.q1 << 16);
++    float sm = 0.0;
++    [[unroll]] for (uint l = 0u; l < 4u; l++) {
++        uint sign7 = bitfieldExtract(ss, 7 * int(l), 7);
++        uint sign8 = sign7 | ((uint(bitCount(sign7)) & 1u) << 7);
++        uint qs = (q32 >> (8u * l)) & 255u;
++        sm += dot(iq_unpack_signed4_fast(iq_lds[2u * qs], sign8 & 15u), xr[2u * l])
++            + dot(iq_unpack_signed4_fast(iq_lds[2u * qs + 1u], sign8 >> 4), xr[2u * l + 1u]);
++    }
++    return db * sm;
++}
++#endif
++#endif
+diff --git a/kernels/mvr_iq2_s_2048_fast.comp b/kernels/mvr_iq2_s_2048_fast.comp
+new file mode 100644
+index 0000000..4802fb0
+--- /dev/null
++++ b/kernels/mvr_iq2_s_2048_fast.comp
+@@ -0,0 +1,7 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++#define IQ_KIND 3
++#define IQ_BLK_BYTES 82u
++#define IQ_LUT_OFF IQ2S_GRID_OFFSET
++#define IQ_LUT_WORDS 2048u
++#include "mvr_iq_2048_fast.glsl"
+diff --git a/kernels/mvr_iq2_s_512_fast.comp b/kernels/mvr_iq2_s_512_fast.comp
+new file mode 100644
+index 0000000..7e9494d
+--- /dev/null
++++ b/kernels/mvr_iq2_s_512_fast.comp
+@@ -0,0 +1,7 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++#define IQ_KIND 3
++#define IQ_BLK_BYTES 82u
++#define IQ_LUT_OFF IQ2S_GRID_OFFSET
++#define IQ_LUT_WORDS 2048u
++#include "mvr_iq_512_fast.glsl"
+diff --git a/kernels/mvr_iq2_xs_2048_fast.comp b/kernels/mvr_iq2_xs_2048_fast.comp
+new file mode 100644
+index 0000000..d9eb5a7
+--- /dev/null
++++ b/kernels/mvr_iq2_xs_2048_fast.comp
+@@ -0,0 +1,7 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++#define IQ_KIND 4
++#define IQ_BLK_BYTES 74u
++#define IQ_LUT_OFF IQ2XS_GRID_OFFSET
++#define IQ_LUT_WORDS 1024u
++#include "mvr_iq_2048_fast.glsl"
+diff --git a/kernels/mvr_iq2_xs_512_fast.comp b/kernels/mvr_iq2_xs_512_fast.comp
+new file mode 100644
+index 0000000..0bdeef4
+--- /dev/null
++++ b/kernels/mvr_iq2_xs_512_fast.comp
+@@ -0,0 +1,7 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++#define IQ_KIND 4
++#define IQ_BLK_BYTES 74u
++#define IQ_LUT_OFF IQ2XS_GRID_OFFSET
++#define IQ_LUT_WORDS 1024u
++#include "mvr_iq_512_fast.glsl"
+diff --git a/kernels/mvr_iq2_xxs_2048_fast.comp b/kernels/mvr_iq2_xxs_2048_fast.comp
+new file mode 100644
+index 0000000..182a3de
+--- /dev/null
++++ b/kernels/mvr_iq2_xxs_2048_fast.comp
+@@ -0,0 +1,7 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++#define IQ_KIND 5
++#define IQ_BLK_BYTES 66u
++#define IQ_LUT_OFF IQ2XXS_GRID_OFFSET
++#define IQ_LUT_WORDS 512u
++#include "mvr_iq_2048_fast.glsl"
+diff --git a/kernels/mvr_iq2_xxs_512_fast.comp b/kernels/mvr_iq2_xxs_512_fast.comp
+new file mode 100644
+index 0000000..2d5e6d5
+--- /dev/null
++++ b/kernels/mvr_iq2_xxs_512_fast.comp
+@@ -0,0 +1,7 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++#define IQ_KIND 5
++#define IQ_BLK_BYTES 66u
++#define IQ_LUT_OFF IQ2XXS_GRID_OFFSET
++#define IQ_LUT_WORDS 512u
++#include "mvr_iq_512_fast.glsl"
+diff --git a/kernels/mvr_iq3_s_2048_fast.comp b/kernels/mvr_iq3_s_2048_fast.comp
+new file mode 100644
+index 0000000..dc26dc4
+--- /dev/null
++++ b/kernels/mvr_iq3_s_2048_fast.comp
+@@ -0,0 +1,7 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++#define IQ_KIND 1
++#define IQ_BLK_BYTES 110u
++#define IQ_LUT_OFF IQ3S_GRID_OFFSET
++#define IQ_LUT_WORDS 512u
++#include "mvr_iq_2048_fast.glsl"
+diff --git a/kernels/mvr_iq3_s_512_fast.comp b/kernels/mvr_iq3_s_512_fast.comp
+new file mode 100644
+index 0000000..bb091d5
+--- /dev/null
++++ b/kernels/mvr_iq3_s_512_fast.comp
+@@ -0,0 +1,7 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++#define IQ_KIND 1
++#define IQ_BLK_BYTES 110u
++#define IQ_LUT_OFF IQ3S_GRID_OFFSET
++#define IQ_LUT_WORDS 512u
++#include "mvr_iq_512_fast.glsl"
+diff --git a/kernels/mvr_iq3_xxs_2048_fast.comp b/kernels/mvr_iq3_xxs_2048_fast.comp
+new file mode 100644
+index 0000000..a6e08dc
+--- /dev/null
++++ b/kernels/mvr_iq3_xxs_2048_fast.comp
+@@ -0,0 +1,7 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++#define IQ_KIND 2
++#define IQ_BLK_BYTES 98u
++#define IQ_LUT_OFF IQ3XXS_GRID_OFFSET
++#define IQ_LUT_WORDS 256u
++#include "mvr_iq_2048_fast.glsl"
+diff --git a/kernels/mvr_iq3_xxs_512_fast.comp b/kernels/mvr_iq3_xxs_512_fast.comp
+new file mode 100644
+index 0000000..6c758e5
+--- /dev/null
++++ b/kernels/mvr_iq3_xxs_512_fast.comp
+@@ -0,0 +1,7 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++#define IQ_KIND 2
++#define IQ_BLK_BYTES 98u
++#define IQ_LUT_OFF IQ3XXS_GRID_OFFSET
++#define IQ_LUT_WORDS 256u
++#include "mvr_iq_512_fast.glsl"
+-- 
+2.43.0
+

@@ -1,0 +1,10 @@
+# Example entry for llama-swap (https://github.com/mostlygeek/llama-swap), so the model shows up
+# next to your other local models behind one OpenAI-compatible port.
+# Only one model fits in 24 GB at a time: llama-swap stops the previous one before starting this.
+models:
+  "qwen4-sc117":
+    name: "Qwen4 35B-A3B SC117 Uncensored (RX 7900 XTX)"
+    cmd: env PORT=${PORT} HOST=127.0.0.1 /path/to/7900-xtx/qwen4-35b-a3b-sc117/scripts/run.sh
+    proxy: http://127.0.0.1:${PORT}
+    checkEndpoint: /health
+    ttl: 0

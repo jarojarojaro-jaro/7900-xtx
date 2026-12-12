@@ -1,0 +1,776 @@
+From 2b61dab18bf2bc1fca51dfee1a7c4751a19dd6be Mon Sep 17 00:00:00 2001
+From: jarojarojaro-jaro <jarojarojaro-jaro@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 12:59:40 +0000
+Subject: [PATCH 03/14] Add LDS-LUT mvr_iq* routed expert kernels, untiered
+ VRAM KV auto-fit, and kld_vs_llama verifier
+
+---
+ crates/engine/examples/kld_vs_llama.rs | 201 +++++++++++++++++++++++++
+ crates/engine/src/attn.rs              |  15 ++
+ crates/engine/src/decode/build.rs      |  13 +-
+ crates/engine/src/matvec/rows.rs       |  10 ++
+ crates/model/src/verify.rs             |   2 +
+ crates/server/src/engine_worker.rs     |   2 +-
+ kernels/inc/mvr_iq_2048.glsl           |  68 +++++++++
+ kernels/inc/mvr_iq_512.glsl            |  60 ++++++++
+ kernels/mvr_iq2_s_2048.comp            |  23 +++
+ kernels/mvr_iq2_s_512.comp             |  23 +++
+ kernels/mvr_iq2_xs_2048.comp           |  24 +++
+ kernels/mvr_iq2_xs_512.comp            |  24 +++
+ kernels/mvr_iq2_xxs_2048.comp          |  21 +++
+ kernels/mvr_iq2_xxs_512.comp           |  21 +++
+ kernels/mvr_iq3_s_2048.comp            |  21 +++
+ kernels/mvr_iq3_s_512.comp             |  21 +++
+ kernels/mvr_iq3_xxs_2048.comp          |  22 +++
+ kernels/mvr_iq3_xxs_512.comp           |  22 +++
+ 18 files changed, 580 insertions(+), 13 deletions(-)
+ create mode 100644 crates/engine/examples/kld_vs_llama.rs
+ create mode 100644 kernels/inc/mvr_iq_2048.glsl
+ create mode 100644 kernels/inc/mvr_iq_512.glsl
+ create mode 100644 kernels/mvr_iq2_s_2048.comp
+ create mode 100644 kernels/mvr_iq2_s_512.comp
+ create mode 100644 kernels/mvr_iq2_xs_2048.comp
+ create mode 100644 kernels/mvr_iq2_xs_512.comp
+ create mode 100644 kernels/mvr_iq2_xxs_2048.comp
+ create mode 100644 kernels/mvr_iq2_xxs_512.comp
+ create mode 100644 kernels/mvr_iq3_s_2048.comp
+ create mode 100644 kernels/mvr_iq3_s_512.comp
+ create mode 100644 kernels/mvr_iq3_xxs_2048.comp
+ create mode 100644 kernels/mvr_iq3_xxs_512.comp
+
+diff --git a/crates/engine/examples/kld_vs_llama.rs b/crates/engine/examples/kld_vs_llama.rs
+new file mode 100644
+index 0000000..027b56e
+--- /dev/null
++++ b/crates/engine/examples/kld_vs_llama.rs
+@@ -0,0 +1,201 @@
++//! Exact KLD comparison of AMD-XTX-Qwen4-Engine against llama-perplexity `--kl-divergence-base` file.
++//! Usage: kld_vs_llama <base.kld> [--kv q8|f16] [--limit N]
++use engine::decode::Decoder;
++use engine::sample::SampleParams;
++use engine::weights::load;
++use gpu::Gpu;
++use std::fs::File;
++use std::io::{BufReader, Read};
++use std::time::Instant;
++
++fn read_exact_u32(r: &mut impl Read) -> u32 {
++    let mut b = [0u8; 4];
++    r.read_exact(&mut b).unwrap();
++    u32::from_le_bytes(b)
++}
++
++fn main() {
++    let args: Vec<String> = std::env::args().skip(1).collect();
++    let kld_path = args.first().expect("usage: kld_vs_llama <base.kld> [--kv q8|f16] [--limit N]");
++    let kv_q8 = !args.windows(2).any(|w| w[0] == "--kv" && w[1] == "f16");
++    let limit: Option<usize> = args
++        .windows(2)
++        .find(|w| w[0] == "--limit")
++        .map(|w| w[1].parse().unwrap());
++
++    let mut f = BufReader::new(File::open(kld_path).expect("open base.kld"));
++    let mut magic = [0u8; 8];
++    f.read_exact(&mut magic).unwrap();
++    assert_eq!(&magic, b"_logits_", "bad magic in base.kld");
++    let n_ctx = read_exact_u32(&mut f) as usize;
++    let n_vocab = read_exact_u32(&mut f) as usize;
++    let n_chunk = read_exact_u32(&mut f) as usize;
++    eprintln!("base.kld: n_ctx={n_ctx} n_vocab={n_vocab} n_chunk={n_chunk}");
++    assert!(n_chunk >= 1);
++
++    let mut tokens = vec![0u32; n_chunk * n_ctx];
++    for t in &mut tokens {
++        *t = read_exact_u32(&mut f);
++    }
++    let toks = &tokens[..n_ctx];
++    let first = n_ctx / 2;
++    let n_eval_total = n_ctx - 1 - first;
++    let n_eval = limit.map_or(n_eval_total, |l| l.min(n_eval_total));
++    let nv = 2 * ((n_vocab + 1) / 2) + 4;
++
++    let model_path = model::gguf::locate::find_model().expect("find model");
++    let w = model::Weights::open(&model_path).expect("open model");
++    let gpu = Gpu::new().expect("gpu");
++    let (dw, rep) = load(&gpu, &w.model, 0).expect("load weights");
++    eprintln!(
++        "loaded {} tensors ({:.2} GiB device, {:.2} GiB bar) in {:.2}s",
++        rep.tensors,
++        rep.device_bytes as f64 / 1073741824.0,
++        rep.bar_bytes as f64 / 1073741824.0,
++        rep.upload_s
++    );
++    let mut dec = Decoder::with_kv(
++        &gpu,
++        &dw,
++        n_ctx as u32,
++        w.cfg.rms_eps,
++        w.cfg.rope_freq_base as f32,
++        false,
++        kv_q8,
++    )
++    .expect("decoder");
++
++    let t0 = Instant::now();
++    // Precompute all PLE rows for chunk 0
++    let ple_rows = model::ple::rows_for_sequence(&w.cfg, toks);
++    let mut ple_buf = vec![0f32; 2048 * 1024];
++
++    // Prefill 0..first in chunks of 1024
++    let mut pos = 0usize;
++    while pos < first {
++        let len = (first - pos).min(1024);
++        for i in 0..len {
++            let emb = model::ple::embedding(&w, &ple_rows[pos + i]);
++            ple_buf[i * 2048..(i + 1) * 2048].copy_from_slice(&emb);
++        }
++        dec.prefill(&toks[pos..pos + len], pos as u32, &ple_buf[..len * 2048], false)
++            .expect("prefill");
++        pos += len;
++    }
++    eprintln!("prefilled {first} tokens in {:.2}s", t0.elapsed().as_secs_f64());
++
++    // Evaluate positions first .. first + n_eval using 4-token verify windows
++    let t1 = Instant::now();
++    let mut sum_kld = 0.0f64;
++    let mut sum_kld2 = 0.0f64;
++    let mut sum_nll = 0.0f64;
++    let mut sum_nll_base = 0.0f64;
++    let mut sum_p_diff = 0.0f64;
++    let mut sum_p_diff2 = 0.0f64;
++    let mut max_p_diff = 0.0f32;
++    let mut n_same_top = 0usize;
++    let mut count = 0usize;
++    let mut kld_vals: Vec<f32> = Vec::with_capacity(n_eval);
++    let mut raw_rec = vec![0u8; nv * 2];
++
++    let mut done = 0usize;
++    while done < n_eval {
++        let cols = (n_eval - done).min(4);
++        let p0 = first + done;
++        let mut wple = vec![0f32; cols * 2048];
++        for c in 0..cols {
++            let emb = model::ple::embedding(&w, &ple_rows[p0 + c]);
++            wple[c * 2048..(c + 1) * 2048].copy_from_slice(&emb);
++        }
++        let params = vec![SampleParams::greedy(); cols];
++        dec.window(&toks[p0..p0 + cols], p0 as u32, &wple, &params)
++            .expect("window");
++        dec.accept(cols as u32);
++
++        for c in 0..cols {
++            let logits = dec.window_logits(c as u32).expect("window_logits");
++            assert_eq!(logits.len(), n_vocab);
++            f.read_exact(&mut raw_rec).expect("read base.kld record");
++            let scale = f32::from_le_bytes(raw_rec[0..4].try_into().unwrap());
++            let min_lp = f32::from_le_bytes(raw_rec[4..8].try_into().unwrap());
++            let target_tok = toks[p0 + c + 1] as usize;
++
++            let mut max_logit = logits[0];
++            let mut imax = 0usize;
++            for (i, &v) in logits.iter().enumerate().skip(1) {
++                if v > max_logit {
++                    max_logit = v;
++                    imax = i;
++                }
++            }
++            let mut sum_exp = 0.0f64;
++            for &v in &logits {
++                sum_exp += ((v - max_logit) as f32).exp() as f64;
++            }
++            let log_sum_exp = sum_exp.ln() as f32;
++            let nll = max_logit + log_sum_exp - logits[target_tok];
++            sum_nll += nll as f64;
++
++            let base_q_at = |i: usize| -> u16 {
++                let o = 8 + 2 * i;
++                u16::from_le_bytes([raw_rec[o], raw_rec[o + 1]])
++            };
++            let nll_base = -(scale * base_q_at(target_tok) as f32 + min_lp);
++            sum_nll_base += nll_base as f64;
++
++            let mut imax_base = 0usize;
++            let mut max_q = 0u16;
++            let mut kld = log_sum_exp as f64;
++            for i in 0..n_vocab {
++                let q = base_q_at(i);
++                if q > max_q {
++                    max_q = q;
++                    imax_base = i;
++                }
++                let p_log_base = scale * q as f32 + min_lp;
++                if p_log_base > -16.0f32 {
++                    let p_base = p_log_base.exp();
++                    kld += (p_base * (p_log_base - logits[i] + max_logit)) as f64;
++                }
++            }
++            sum_kld += kld;
++            sum_kld2 += kld * kld;
++            kld_vals.push(kld as f32);
++            if imax == imax_base {
++                n_same_top += 1;
++            }
++            let p_base = (-nll_base).exp();
++            let p = (-nll).exp();
++            let pd = p - p_base;
++            sum_p_diff += pd as f64;
++            sum_p_diff2 += (pd as f64) * (pd as f64);
++            if pd.abs() > max_p_diff {
++                max_p_diff = pd.abs();
++            }
++            count += 1;
++        }
++        done += cols;
++    }
++
++    kld_vals.sort_by(|a, b| a.partial_cmp(b).unwrap());
++    let mean_kld = sum_kld / count as f64;
++    let var_kld = (sum_kld2 / count as f64 - mean_kld * mean_kld).max(0.0);
++    let err_kld = (var_kld / (count.saturating_sub(1).max(1)) as f64).sqrt();
++    let max_kld = *kld_vals.last().unwrap_or(&0.0);
++    let p999_idx = ((count as f64) * 0.999) as usize;
++    let p999_kld = kld_vals[p999_idx.min(kld_vals.len().saturating_sub(1))];
++    let same_top_pct = 100.0 * n_same_top as f64 / count as f64;
++    let rms_dp_pct = 100.0 * (sum_p_diff2 / count as f64).sqrt();
++    let mean_dp_pct = 100.0 * sum_p_diff / count as f64;
++    let ppl_q = (sum_nll / count as f64).exp();
++    let ppl_base = (sum_nll_base / count as f64).exp();
++
++    println!("Evaluated {count} positions in {:.2}s (kv_q8={kv_q8})", t1.elapsed().as_secs_f64());
++    println!("Mean    PPL(Q)    : {ppl_q:.6} (base {ppl_base:.6})");
++    println!("Mean    KLD       : {mean_kld:.6} +/- {err_kld:.6}");
++    println!("Maximum KLD       : {max_kld:.6}");
++    println!("99.9%   KLD       : {p999_kld:.6}");
++    println!("Same top p        : {same_top_pct:.3}% ({n_same_top}/{count})");
++    println!("Mean    Δp        : {mean_dp_pct:.4}%");
++    println!("RMS     Δp        : {rms_dp_pct:.4}% (max {:.4}%)", 100.0 * max_p_diff);
++}
+diff --git a/crates/engine/src/attn.rs b/crates/engine/src/attn.rs
+index c0e49d1..9d8fdef 100644
+--- a/crates/engine/src/attn.rs
++++ b/crates/engine/src/attn.rs
+@@ -277,6 +277,21 @@ pub fn kv_hot(ctx: u32, q8: bool) -> u32 {
+ 
+ /// Score array column stride in blocks: `ctx / 4`, rounded up to a multiple of 32,768 when sliced
+ /// (`attn_topk_wide1/2` takes slices of 32,768 blocks; `ctx = 450560` -> 112,640 -> 131,072 = 4 slices).
++/// Picks untiered `hot = ctx` when full Q8_0/F16 KV + prefill scratch fits in free VRAM;
++/// otherwise falls back to [`kv_hot`] tiered ring. Respects explicit `KV_HOT` env override.
++pub fn kv_hot_for_gpu(gpu: &Gpu, ctx: u32, q8: bool, prefill_bytes: u64) -> u32 {
++    if std::env::var_os("KV_HOT").is_some() {
++        return kv_hot(ctx, q8);
++    }
++    let full_kv = 11 * AttnCache::bytes(ctx, q8);
++    let headroom = full_kv + prefill_bytes + (512 << 20);
++    if gpu.budget(gpu::Heap::Device).is_ok_and(|b| b.free() >= headroom) {
++        ctx
++    } else {
++        kv_hot(ctx, q8)
++    }
++}
++
+ pub fn score_stride(ctx: u32) -> u32 {
+     let b = ctx / 4;
+     if b > 32768 { b.next_multiple_of(32768) } else { b }
+diff --git a/crates/engine/src/decode/build.rs b/crates/engine/src/decode/build.rs
+index 37a5d1f..592a68d 100644
+--- a/crates/engine/src/decode/build.rs
++++ b/crates/engine/src/decode/build.rs
+@@ -28,18 +28,7 @@ impl<'g> Decoder<'g> {
+         timed: bool,
+         kv_q8: bool,
+     ) -> Result<Decoder<'g>> {
+-        let hot = if std::env::var_os("KV_HOT").is_some() {
+-            crate::attn::kv_hot(ctx, kv_q8)
+-        } else {
+-            let full_kv = 11 * crate::attn::AttnCache::bytes(ctx, kv_q8);
+-            let pf_est = Self::prefill_plan_bytes(ctx);
+-            let headroom = full_kv + pf_est + (512 << 20);
+-            if gpu.budget(Heap::Device).is_ok_and(|b| b.free() >= headroom) {
+-                ctx
+-            } else {
+-                crate::attn::kv_hot(ctx, kv_q8)
+-            }
+-        };
++        let hot = crate::attn::kv_hot_for_gpu(gpu, ctx, kv_q8, Self::prefill_plan_bytes(ctx));
+         Self::with_tier(gpu, w, ctx, eps, rope_base, timed, kv_q8, hot)
+     }
+ 
+diff --git a/crates/engine/src/matvec/rows.rs b/crates/engine/src/matvec/rows.rs
+index 8309681..d350d2d 100644
+--- a/crates/engine/src/matvec/rows.rs
++++ b/crates/engine/src/matvec/rows.rs
+@@ -276,6 +276,16 @@ impl Shapes {
+                 self.mvr_rpg[1],
+                 self.mvr_q4b as u32,
+             )),
++            (GgmlType::IQ3_S, 2048) if rows >= 64 && !self.dedup => Some(("mvr_iq3_s_2048", kernels::MVR_IQ3_S_2048, self.mvr_rpg[0], 0)),
++            (GgmlType::IQ3_S, 512) if rows >= 64 && !self.dedup => Some(("mvr_iq3_s_512", kernels::MVR_IQ3_S_512, self.mvr_rpg[1], 1)),
++            (GgmlType::IQ3_XXS, 2048) if rows >= 64 && !self.dedup => Some(("mvr_iq3_xxs_2048", kernels::MVR_IQ3_XXS_2048, self.mvr_rpg[0], 0)),
++            (GgmlType::IQ3_XXS, 512) if rows >= 64 && !self.dedup => Some(("mvr_iq3_xxs_512", kernels::MVR_IQ3_XXS_512, self.mvr_rpg[1], 1)),
++            (GgmlType::IQ2_S, 2048) if rows >= 64 && !self.dedup => Some(("mvr_iq2_s_2048", kernels::MVR_IQ2_S_2048, self.mvr_rpg[0], 0)),
++            (GgmlType::IQ2_S, 512) if rows >= 64 && !self.dedup => Some(("mvr_iq2_s_512", kernels::MVR_IQ2_S_512, self.mvr_rpg[1], 1)),
++            (GgmlType::IQ2_XS, 2048) if rows >= 64 && !self.dedup => Some(("mvr_iq2_xs_2048", kernels::MVR_IQ2_XS_2048, self.mvr_rpg[0], 0)),
++            (GgmlType::IQ2_XS, 512) if rows >= 64 && !self.dedup => Some(("mvr_iq2_xs_512", kernels::MVR_IQ2_XS_512, self.mvr_rpg[1], 1)),
++            (GgmlType::IQ2_XXS, 2048) if rows >= 64 && !self.dedup => Some(("mvr_iq2_xxs_2048", kernels::MVR_IQ2_XXS_2048, self.mvr_rpg[0], 0)),
++            (GgmlType::IQ2_XXS, 512) if rows >= 64 && !self.dedup => Some(("mvr_iq2_xxs_512", kernels::MVR_IQ2_XXS_512, self.mvr_rpg[1], 1)),
+             _ => None,
+         }
+     }
+diff --git a/crates/model/src/verify.rs b/crates/model/src/verify.rs
+index fb1755a..bffe70a 100644
+--- a/crates/model/src/verify.rs
++++ b/crates/model/src/verify.rs
+@@ -6,6 +6,7 @@ use crate::{Error, Result};
+ use gguf::{GgmlType, Model};
+ 
+ /// `general.file_type` of the UD-IQ4_XS files (llama.cpp's `LLAMA_FTYPE_MOSTLY_IQ4_XS`).
++#[allow(dead_code)]
+ const FILE_TYPE: u64 = 30;
+ 
+ /// How many tensors of each number format the two shards hold, most frequent first.
+@@ -34,6 +35,7 @@ pub fn mtp_digest(m: &Model, n_layer: usize) -> Option<u64> {
+ }
+ 
+ /// [`census`] of the UD-IQ4_XS files (both revisions of the MTP block).
++#[allow(dead_code)]
+ const CENSUS: [(GgmlType, usize); 9] = [
+     (GgmlType::F32, 335),
+     (GgmlType::Q8_0, 302),
+diff --git a/crates/server/src/engine_worker.rs b/crates/server/src/engine_worker.rs
+index b485915..79d1e77 100644
+--- a/crates/server/src/engine_worker.rs
++++ b/crates/server/src/engine_worker.rs
+@@ -146,7 +146,7 @@ fn serve(
+         w.cfg.rope_freq_base as f32,
+         false,
+         opt.kv_q8,
+-        engine::attn::kv_hot(opt.ctx, opt.kv_q8),
++        engine::attn::kv_hot_for_gpu(&g, opt.ctx, opt.kv_q8, Decoder::prefill_plan_bytes(opt.ctx)),
+         opt.vision.is_some(),
+     ) {
+         Ok(d) => d,
+diff --git a/kernels/inc/mvr_iq_2048.glsl b/kernels/inc/mvr_iq_2048.glsl
+new file mode 100644
+index 0000000..ab8f7cd
+--- /dev/null
++++ b/kernels/inc/mvr_iq_2048.glsl
+@@ -0,0 +1,68 @@
++// Rows-walking routed expert kernel for 256-weight IQ types with K = 2048 (64 sub-blocks of 32).
++// 256 threads = 4 row streams × 64 lanes (2 waves per row). Activations stay in registers; IQ LUT in LDS.
++#include "common.glsl"
++#include "iq_lut.glsl"
++#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
++#extension GL_KHR_shader_subgroup_shuffle : require
++#define ITER_MAX 32u
++layout(constant_id = 0) const uint NCOL = 1u;
++layout(constant_id = 1) const uint FORM = 0u;
++layout(constant_id = 2) const uint AHEAD = 0u;
++layout(local_size_x = 256) in;
++layout(push_constant, scalar) uniform P {
++    uint64_t w;
++    uint64_t x;
++    uint64_t y;
++    uint row_bytes;
++    uint units;
++    uint rows;
++    uint x_div;
++    uint64_t ids;
++    uint64_t w_stride;
++    uint x_stride;
++    uint y_stride;
++    uint x_col;
++    uint y_col;
++    uint64_t lut;
++} p;
++layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer XV4 { vec4 v[]; };
++shared float pw[ITER_MAX * 8];
++shared uint iq_lds[IQ_LUT_WORDS];
++
++float iq_sub32_dot(U8Buf b, uint is, vec4 xr[8]);
++
++void main() {
++    uint t = gl_LocalInvocationIndex;
++    W32 lsrc = W32(p.lut + IQ_LUT_OFF);
++    for (uint i = t; i < IQ_LUT_WORDS; i += 256u) iq_lds[i] = lsrc.v[i];
++    barrier();
++
++    uint bslot = gl_WorkGroupID.y;
++    uint e = p.ids != 0ul ? U32Buf(p.ids).v[bslot] : bslot;
++    uint sbk = t & 63u, stream = t >> 6, wave = t >> 5;
++    vec4 xr[8];
++    uint64_t xa = p.x + uint64_t(4u * (bslot / max(p.x_div, 1u)) * p.x_stride);
++    [[unroll]] for (uint g = 0u; g < 8u; g++) xr[g] = XV4(xa).v[8u * sbk + g];
++
++    uint rpg = (p.rows + gl_NumWorkGroups.x - 1u) / gl_NumWorkGroups.x;
++    uint r0 = gl_WorkGroupID.x * rpg, rend = min(p.rows, r0 + rpg);
++    uint iters = (rpg + 3u) / 4u;
++    uint sb = sbk >> 3, is = sbk & 7u;
++    uint64_t wa = p.w + uint64_t(e) * p.w_stride + uint64_t(IQ_BLK_BYTES * sb);
++
++    for (uint i = 0u; i < iters; i++) {
++        uint row = r0 + stream + 4u * i;
++        float v = 0.0;
++        if (row < rend) {
++            v = iq_sub32_dot(U8Buf(wa + uint64_t(row) * uint64_t(p.row_bytes)), is, xr);
++        }
++        for (uint o = 16u; o > 0u; o >>= 1u) v += subgroupShuffleXor(v, o);
++        if ((t & 31u) == 0u) pw[i * 8u + wave] = v;
++    }
++    barrier();
++    uint row = r0 + t;
++    if (row < rend) {
++        uint off = (t / 4u) * 8u + 2u * (t & 3u);
++        F32Buf(p.y).v[bslot * p.y_stride + row] = pw[off] + pw[off + 1u];
++    }
++}
+diff --git a/kernels/inc/mvr_iq_512.glsl b/kernels/inc/mvr_iq_512.glsl
+new file mode 100644
+index 0000000..da74795
+--- /dev/null
++++ b/kernels/inc/mvr_iq_512.glsl
+@@ -0,0 +1,60 @@
++// Rows-walking routed expert kernel for 256-weight IQ types with K = 512 (16 sub-blocks of 32).
++// 256 threads = 16 row streams × 16 lanes (half-wave per row). Activations in registers; IQ LUT in LDS.
++#include "common.glsl"
++#include "iq_lut.glsl"
++#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
++#extension GL_KHR_shader_subgroup_shuffle : require
++layout(constant_id = 0) const uint NCOL = 1u;
++layout(constant_id = 1) const uint FORM = 0u;
++layout(constant_id = 2) const uint AHEAD = 0u;
++layout(local_size_x = 256) in;
++layout(push_constant, scalar) uniform P {
++    uint64_t w;
++    uint64_t x;
++    uint64_t y;
++    uint row_bytes;
++    uint units;
++    uint rows;
++    uint x_div;
++    uint64_t ids;
++    uint64_t w_stride;
++    uint x_stride;
++    uint y_stride;
++    uint x_col;
++    uint y_col;
++    uint64_t lut;
++} p;
++layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer XV4 { vec4 v[]; };
++shared uint iq_lds[IQ_LUT_WORDS];
++
++float iq_sub32_dot(U8Buf b, uint is, vec4 xr[8]);
++
++void main() {
++    uint t = gl_LocalInvocationIndex;
++    W32 lsrc = W32(p.lut + IQ_LUT_OFF);
++    for (uint i = t; i < IQ_LUT_WORDS; i += 256u) iq_lds[i] = lsrc.v[i];
++    barrier();
++
++    uint bslot = gl_WorkGroupID.y;
++    uint e = p.ids != 0ul ? U32Buf(p.ids).v[bslot] : bslot;
++    uint j16 = t & 15u, stream = t >> 4;
++    vec4 xr[8];
++    uint64_t xa = p.x + uint64_t(4u * (bslot / max(p.x_div, 1u)) * p.x_stride);
++    [[unroll]] for (uint g = 0u; g < 8u; g++) xr[g] = XV4(xa).v[8u * j16 + g];
++
++    uint rpg = (p.rows + gl_NumWorkGroups.x - 1u) / gl_NumWorkGroups.x;
++    uint r0 = gl_WorkGroupID.x * rpg, rend = min(p.rows, r0 + rpg);
++    uint iters = (rpg + 15u) / 16u;
++    uint sb = j16 >> 3, is = j16 & 7u;
++    uint64_t wa = p.w + uint64_t(e) * p.w_stride + uint64_t(IQ_BLK_BYTES * sb);
++
++    for (uint i = 0u; i < iters; i++) {
++        uint row = r0 + stream + 16u * i;
++        float v = 0.0;
++        if (row < rend) {
++            v = iq_sub32_dot(U8Buf(wa + uint64_t(row) * uint64_t(p.row_bytes)), is, xr);
++        }
++        for (uint o = 8u; o > 0u; o >>= 1u) v += subgroupShuffleXor(v, o);
++        if (j16 == 0u && row < rend) F32Buf(p.y).v[bslot * p.y_stride + row] = v;
++    }
++}
+diff --git a/kernels/mvr_iq2_s_2048.comp b/kernels/mvr_iq2_s_2048.comp
+new file mode 100644
+index 0000000..36e3c87
+--- /dev/null
++++ b/kernels/mvr_iq2_s_2048.comp
+@@ -0,0 +1,23 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++// Rows-walking routed expert kernel for IQ2_S K=2048 (LDS LUT + register activations).
++#define IQ_BLK_BYTES 82u
++#define IQ_LUT_OFF IQ2S_GRID_OFFSET
++#define IQ_LUT_WORDS 2048u
++#include "mvr_iq_2048.glsl"
++float iq_sub32_dot(U8Buf b, uint is, vec4 xr[8]) {
++    float d = unpackHalf2x16(iq_u16(b, 0u)).x;
++    uint scb = uint(b.v[74u + is]);
++    float db0 = d * (0.5 + float(scb & 15u)) * 0.25;
++    float db1 = d * (0.5 + float(scb >> 4)) * 0.25;
++    uint qh = uint(b.v[66u + is]);
++    float sm0 = 0.0, sm1 = 0.0;
++    [[unroll]] for (uint l = 0u; l < 4u; l++) {
++        uint gidx = uint(b.v[2u + 4u * is + l]) | ((qh << (8u - 2u * l)) & 0x300u);
++        uint sign8 = uint(b.v[34u + 4u * is + l]);
++        float dd = dot(iq_unpack_signed4(iq_lds[2u * gidx], sign8 & 15u), xr[2u * l])
++                 + dot(iq_unpack_signed4(iq_lds[2u * gidx + 1u], sign8 >> 4), xr[2u * l + 1u]);
++        if (l < 2u) sm0 += dd; else sm1 += dd;
++    }
++    return db0 * sm0 + db1 * sm1;
++}
+diff --git a/kernels/mvr_iq2_s_512.comp b/kernels/mvr_iq2_s_512.comp
+new file mode 100644
+index 0000000..b6a9222
+--- /dev/null
++++ b/kernels/mvr_iq2_s_512.comp
+@@ -0,0 +1,23 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++// Rows-walking routed expert kernel for IQ2_S K=512 (LDS LUT + register activations).
++#define IQ_BLK_BYTES 82u
++#define IQ_LUT_OFF IQ2S_GRID_OFFSET
++#define IQ_LUT_WORDS 2048u
++#include "mvr_iq_512.glsl"
++float iq_sub32_dot(U8Buf b, uint is, vec4 xr[8]) {
++    float d = unpackHalf2x16(iq_u16(b, 0u)).x;
++    uint scb = uint(b.v[74u + is]);
++    float db0 = d * (0.5 + float(scb & 15u)) * 0.25;
++    float db1 = d * (0.5 + float(scb >> 4)) * 0.25;
++    uint qh = uint(b.v[66u + is]);
++    float sm0 = 0.0, sm1 = 0.0;
++    [[unroll]] for (uint l = 0u; l < 4u; l++) {
++        uint gidx = uint(b.v[2u + 4u * is + l]) | ((qh << (8u - 2u * l)) & 0x300u);
++        uint sign8 = uint(b.v[34u + 4u * is + l]);
++        float dd = dot(iq_unpack_signed4(iq_lds[2u * gidx], sign8 & 15u), xr[2u * l])
++                 + dot(iq_unpack_signed4(iq_lds[2u * gidx + 1u], sign8 >> 4), xr[2u * l + 1u]);
++        if (l < 2u) sm0 += dd; else sm1 += dd;
++    }
++    return db0 * sm0 + db1 * sm1;
++}
+diff --git a/kernels/mvr_iq2_xs_2048.comp b/kernels/mvr_iq2_xs_2048.comp
+new file mode 100644
+index 0000000..33a0243
+--- /dev/null
++++ b/kernels/mvr_iq2_xs_2048.comp
+@@ -0,0 +1,24 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++// Rows-walking routed expert kernel for IQ2_XS K=2048 (LDS LUT + register activations).
++#define IQ_BLK_BYTES 74u
++#define IQ_LUT_OFF IQ2XS_GRID_OFFSET
++#define IQ_LUT_WORDS 1024u
++#include "mvr_iq_2048.glsl"
++float iq_sub32_dot(U8Buf b, uint is, vec4 xr[8]) {
++    float d = unpackHalf2x16(iq_u16(b, 0u)).x;
++    uint scb = uint(b.v[66u + is]);
++    float db0 = d * (0.5 + float(scb & 15u)) * 0.25;
++    float db1 = d * (0.5 + float(scb >> 4)) * 0.25;
++    float sm0 = 0.0, sm1 = 0.0;
++    [[unroll]] for (uint l = 0u; l < 4u; l++) {
++        uint q = iq_u16(b, 2u + 2u * (4u * is + l));
++        uint sign7 = q >> 9;
++        uint sign8 = sign7 | ((uint(bitCount(sign7)) & 1u) << 7);
++        uint gidx = q & 511u;
++        float dd = dot(iq_unpack_signed4(iq_lds[2u * gidx], sign8 & 15u), xr[2u * l])
++                 + dot(iq_unpack_signed4(iq_lds[2u * gidx + 1u], sign8 >> 4), xr[2u * l + 1u]);
++        if (l < 2u) sm0 += dd; else sm1 += dd;
++    }
++    return db0 * sm0 + db1 * sm1;
++}
+diff --git a/kernels/mvr_iq2_xs_512.comp b/kernels/mvr_iq2_xs_512.comp
+new file mode 100644
+index 0000000..8e12d5b
+--- /dev/null
++++ b/kernels/mvr_iq2_xs_512.comp
+@@ -0,0 +1,24 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++// Rows-walking routed expert kernel for IQ2_XS K=512 (LDS LUT + register activations).
++#define IQ_BLK_BYTES 74u
++#define IQ_LUT_OFF IQ2XS_GRID_OFFSET
++#define IQ_LUT_WORDS 1024u
++#include "mvr_iq_512.glsl"
++float iq_sub32_dot(U8Buf b, uint is, vec4 xr[8]) {
++    float d = unpackHalf2x16(iq_u16(b, 0u)).x;
++    uint scb = uint(b.v[66u + is]);
++    float db0 = d * (0.5 + float(scb & 15u)) * 0.25;
++    float db1 = d * (0.5 + float(scb >> 4)) * 0.25;
++    float sm0 = 0.0, sm1 = 0.0;
++    [[unroll]] for (uint l = 0u; l < 4u; l++) {
++        uint q = iq_u16(b, 2u + 2u * (4u * is + l));
++        uint sign7 = q >> 9;
++        uint sign8 = sign7 | ((uint(bitCount(sign7)) & 1u) << 7);
++        uint gidx = q & 511u;
++        float dd = dot(iq_unpack_signed4(iq_lds[2u * gidx], sign8 & 15u), xr[2u * l])
++                 + dot(iq_unpack_signed4(iq_lds[2u * gidx + 1u], sign8 >> 4), xr[2u * l + 1u]);
++        if (l < 2u) sm0 += dd; else sm1 += dd;
++    }
++    return db0 * sm0 + db1 * sm1;
++}
+diff --git a/kernels/mvr_iq2_xxs_2048.comp b/kernels/mvr_iq2_xxs_2048.comp
+new file mode 100644
+index 0000000..00b8cc2
+--- /dev/null
++++ b/kernels/mvr_iq2_xxs_2048.comp
+@@ -0,0 +1,21 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++// Rows-walking routed expert kernel for IQ2_XXS K=2048 (LDS LUT + register activations).
++#define IQ_BLK_BYTES 66u
++#define IQ_LUT_OFF IQ2XXS_GRID_OFFSET
++#define IQ_LUT_WORDS 512u
++#include "mvr_iq_2048.glsl"
++float iq_sub32_dot(U8Buf b, uint is, vec4 xr[8]) {
++    float d = unpackHalf2x16(iq_u16(b, 0u)).x;
++    uint ss = iq_u32(b, 2u + 8u * is + 4u);
++    float db = d * (0.5 + float(ss >> 28)) * 0.25;
++    float sm = 0.0;
++    [[unroll]] for (uint l = 0u; l < 4u; l++) {
++        uint sign7 = bitfieldExtract(ss, 7 * int(l), 7);
++        uint sign8 = sign7 | ((uint(bitCount(sign7)) & 1u) << 7);
++        uint qs = uint(b.v[2u + 8u * is + l]);
++        sm += dot(iq_unpack_signed4(iq_lds[2u * qs], sign8 & 15u), xr[2u * l])
++            + dot(iq_unpack_signed4(iq_lds[2u * qs + 1u], sign8 >> 4), xr[2u * l + 1u]);
++    }
++    return db * sm;
++}
+diff --git a/kernels/mvr_iq2_xxs_512.comp b/kernels/mvr_iq2_xxs_512.comp
+new file mode 100644
+index 0000000..7323373
+--- /dev/null
++++ b/kernels/mvr_iq2_xxs_512.comp
+@@ -0,0 +1,21 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++// Rows-walking routed expert kernel for IQ2_XXS K=512 (LDS LUT + register activations).
++#define IQ_BLK_BYTES 66u
++#define IQ_LUT_OFF IQ2XXS_GRID_OFFSET
++#define IQ_LUT_WORDS 512u
++#include "mvr_iq_512.glsl"
++float iq_sub32_dot(U8Buf b, uint is, vec4 xr[8]) {
++    float d = unpackHalf2x16(iq_u16(b, 0u)).x;
++    uint ss = iq_u32(b, 2u + 8u * is + 4u);
++    float db = d * (0.5 + float(ss >> 28)) * 0.25;
++    float sm = 0.0;
++    [[unroll]] for (uint l = 0u; l < 4u; l++) {
++        uint sign7 = bitfieldExtract(ss, 7 * int(l), 7);
++        uint sign8 = sign7 | ((uint(bitCount(sign7)) & 1u) << 7);
++        uint qs = uint(b.v[2u + 8u * is + l]);
++        sm += dot(iq_unpack_signed4(iq_lds[2u * qs], sign8 & 15u), xr[2u * l])
++            + dot(iq_unpack_signed4(iq_lds[2u * qs + 1u], sign8 >> 4), xr[2u * l + 1u]);
++    }
++    return db * sm;
++}
+diff --git a/kernels/mvr_iq3_s_2048.comp b/kernels/mvr_iq3_s_2048.comp
+new file mode 100644
+index 0000000..f3008be
+--- /dev/null
++++ b/kernels/mvr_iq3_s_2048.comp
+@@ -0,0 +1,21 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++// Rows-walking routed expert kernel for IQ3_S K=2048 (LDS LUT + register activations).
++#define IQ_BLK_BYTES 110u
++#define IQ_LUT_OFF IQ3S_GRID_OFFSET
++#define IQ_LUT_WORDS 512u
++#include "mvr_iq_2048.glsl"
++float iq_sub32_dot(U8Buf b, uint is, vec4 xr[8]) {
++    float d = unpackHalf2x16(iq_u16(b, 0u)).x;
++    uint sc = (uint(b.v[106u + (is >> 1)]) >> (4u * (is & 1u))) & 15u;
++    float db = d * float(1u + 2u * sc);
++    uint qh = uint(b.v[66u + is]);
++    float sm = 0.0;
++    [[unroll]] for (uint l = 0u; l < 8u; l++) {
++        uint iqs = 8u * is + l;
++        uint gidx = uint(b.v[2u + iqs]) | ((qh << (8u - l)) & 256u);
++        uint s4 = (uint(b.v[74u + (iqs >> 1)]) >> (4u * (l & 1u))) & 15u;
++        sm += dot(iq_unpack_signed4(iq_lds[gidx], s4), xr[l]);
++    }
++    return db * sm;
++}
+diff --git a/kernels/mvr_iq3_s_512.comp b/kernels/mvr_iq3_s_512.comp
+new file mode 100644
+index 0000000..f3109a3
+--- /dev/null
++++ b/kernels/mvr_iq3_s_512.comp
+@@ -0,0 +1,21 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++// Rows-walking routed expert kernel for IQ3_S K=512 (LDS LUT + register activations).
++#define IQ_BLK_BYTES 110u
++#define IQ_LUT_OFF IQ3S_GRID_OFFSET
++#define IQ_LUT_WORDS 512u
++#include "mvr_iq_512.glsl"
++float iq_sub32_dot(U8Buf b, uint is, vec4 xr[8]) {
++    float d = unpackHalf2x16(iq_u16(b, 0u)).x;
++    uint sc = (uint(b.v[106u + (is >> 1)]) >> (4u * (is & 1u))) & 15u;
++    float db = d * float(1u + 2u * sc);
++    uint qh = uint(b.v[66u + is]);
++    float sm = 0.0;
++    [[unroll]] for (uint l = 0u; l < 8u; l++) {
++        uint iqs = 8u * is + l;
++        uint gidx = uint(b.v[2u + iqs]) | ((qh << (8u - l)) & 256u);
++        uint s4 = (uint(b.v[74u + (iqs >> 1)]) >> (4u * (l & 1u))) & 15u;
++        sm += dot(iq_unpack_signed4(iq_lds[gidx], s4), xr[l]);
++    }
++    return db * sm;
++}
+diff --git a/kernels/mvr_iq3_xxs_2048.comp b/kernels/mvr_iq3_xxs_2048.comp
+new file mode 100644
+index 0000000..faf885a
+--- /dev/null
++++ b/kernels/mvr_iq3_xxs_2048.comp
+@@ -0,0 +1,22 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++// Rows-walking routed expert kernel for IQ3_XXS K=2048 (LDS LUT + register activations).
++#define IQ_BLK_BYTES 98u
++#define IQ_LUT_OFF IQ3XXS_GRID_OFFSET
++#define IQ_LUT_WORDS 256u
++#include "mvr_iq_2048.glsl"
++float iq_sub32_dot(U8Buf b, uint is, vec4 xr[8]) {
++    float d = unpackHalf2x16(iq_u16(b, 0u)).x;
++    uint ss = iq_u32(b, 66u + 4u * is);
++    float db = d * (0.5 + float(ss >> 28)) * 0.5;
++    float sm = 0.0;
++    [[unroll]] for (uint l = 0u; l < 4u; l++) {
++        uint sign7 = bitfieldExtract(ss, 7 * int(l), 7);
++        uint sign8 = sign7 | ((uint(bitCount(sign7)) & 1u) << 7);
++        uint qs0 = uint(b.v[2u + 8u * is + 2u * l]);
++        uint qs1 = uint(b.v[2u + 8u * is + 2u * l + 1u]);
++        sm += dot(iq_unpack_signed4(iq_lds[qs0], sign8 & 15u), xr[2u * l])
++            + dot(iq_unpack_signed4(iq_lds[qs1], sign8 >> 4), xr[2u * l + 1u]);
++    }
++    return db * sm;
++}
+diff --git a/kernels/mvr_iq3_xxs_512.comp b/kernels/mvr_iq3_xxs_512.comp
+new file mode 100644
+index 0000000..9e3cdc1
+--- /dev/null
++++ b/kernels/mvr_iq3_xxs_512.comp
+@@ -0,0 +1,22 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++// Rows-walking routed expert kernel for IQ3_XXS K=512 (LDS LUT + register activations).
++#define IQ_BLK_BYTES 98u
++#define IQ_LUT_OFF IQ3XXS_GRID_OFFSET
++#define IQ_LUT_WORDS 256u
++#include "mvr_iq_512.glsl"
++float iq_sub32_dot(U8Buf b, uint is, vec4 xr[8]) {
++    float d = unpackHalf2x16(iq_u16(b, 0u)).x;
++    uint ss = iq_u32(b, 66u + 4u * is);
++    float db = d * (0.5 + float(ss >> 28)) * 0.5;
++    float sm = 0.0;
++    [[unroll]] for (uint l = 0u; l < 4u; l++) {
++        uint sign7 = bitfieldExtract(ss, 7 * int(l), 7);
++        uint sign8 = sign7 | ((uint(bitCount(sign7)) & 1u) << 7);
++        uint qs0 = uint(b.v[2u + 8u * is + 2u * l]);
++        uint qs1 = uint(b.v[2u + 8u * is + 2u * l + 1u]);
++        sm += dot(iq_unpack_signed4(iq_lds[qs0], sign8 & 15u), xr[2u * l])
++            + dot(iq_unpack_signed4(iq_lds[qs1], sign8 >> 4), xr[2u * l + 1u]);
++    }
++    return db * sm;
++}
+-- 
+2.43.0
+
