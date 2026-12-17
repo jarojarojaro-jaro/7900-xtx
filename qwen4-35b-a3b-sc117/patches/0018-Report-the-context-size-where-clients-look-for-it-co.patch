@@ -1,0 +1,82 @@
+From 55b997de996d79fe649be109d4bc63192f1f0900 Mon Sep 17 00:00:00 2001
+From: jarojarojaro-jaro <jarojarojaro-jaro@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 16:25:06 +0100
+Subject: [PATCH] Report the context size where clients look for it:
+ context_length, max_model_len, /props
+
+Clients that cannot read meta.n_ctx fall back to their own default (often 131072)
+and compact a 450K conversation at 128K.
+---
+ crates/server/src/api.rs    | 18 +++++++++++++++++-
+ crates/server/tests/http.rs |  7 +++++++
+ 2 files changed, 24 insertions(+), 1 deletion(-)
+
+diff --git a/crates/server/src/api.rs b/crates/server/src/api.rs
+index 22db2e8..5c08f95 100644
+--- a/crates/server/src/api.rs
++++ b/crates/server/src/api.rs
+@@ -2,7 +2,10 @@
+ //!
+ //! * `POST /v1/chat/completions` — streaming (SSE) and non-streaming; `reasoning_content` apart from
+ //!   `content`; `timings` as llama-server reports them (`bench-endpoint` reads those).
+-//! * `GET /v1/models`, `GET /health`, `GET /metrics` (Prometheus text)
++//! * `GET /v1/models`, `GET /props`, `GET /health`, `GET /metrics` (Prometheus text). The context
++//!   size is in every field clients probe for it: `context_length` (OpenRouter), `max_model_len`
++//!   (vLLM), `meta.n_ctx` and `/props` `default_generation_settings.n_ctx` (llama-server), so a
++//!   client does not fall back to its own default (often 131 072) and compact early.
+ //! * `POST /tokenize`, `POST /detokenize`, `POST /apply-template`
+ //!
+ //! A request is rendered and tokenized here, then queued for the GPU thread ([`crate::worker::Job`]).
+@@ -168,6 +171,7 @@ pub fn router(app: Arc<App>) -> Router {
+         .route("/chat/completions", post(chat))
+         .route("/v1/models", get(models))
+         .route("/models", get(models))
++        .route("/props", get(props))
+         .route("/health", get(health))
+         // llama-swap's preload asks for "/" after /health; it only starts the process, the first
+         // chat request loads the model
+@@ -242,11 +246,23 @@ async fn models(State(app): State<Arc<App>>) -> Json<Value> {
+             "object": "model",
+             "created": app.started,
+             "owned_by": "amd-engine",
++            "context_length": app.ctx,
++            "max_model_len": app.ctx,
+             "meta": {"n_ctx": app.ctx, "n_vocab": app.tok.tokens.len(), "engine": app.config},
+         }],
+     }))
+ }
+ 
++/// The subset of llama-server's `/props` that clients read to size their context window.
++async fn props(State(app): State<Arc<App>>) -> Json<Value> {
++    Json(json!({
++        "default_generation_settings": {"n_ctx": app.ctx},
++        "n_ctx": app.ctx,
++        "total_slots": 1,
++        "model_alias": MODEL_ID,
++    }))
++}
++
+ /// Always 200 once the server listens: the model is loaded by the first request.
+ async fn health(State(app): State<Arc<App>>) -> Json<Value> {
+     Json(json!({"status": "ok", "loaded": app.loaded.load(Ordering::Relaxed)}))
+diff --git a/crates/server/tests/http.rs b/crates/server/tests/http.rs
+index a19fc8b..1810dc5 100644
+--- a/crates/server/tests/http.rs
++++ b/crates/server/tests/http.rs
+@@ -574,6 +574,13 @@ async fn small_routes() {
+     let v: Value = serde_json::from_str(&b).unwrap();
+     assert_eq!(v["data"][0]["id"], "amd-engine");
+     assert_eq!(v["data"][0]["meta"]["n_ctx"], 4096);
++    assert_eq!(v["data"][0]["context_length"], 4096);
++    assert_eq!(v["data"][0]["max_model_len"], 4096);
++    let (s, b) = call(&r, "GET", "/props", None).await;
++    assert_eq!(s, StatusCode::OK);
++    let p: Value = serde_json::from_str(&b).unwrap();
++    assert_eq!(p["default_generation_settings"]["n_ctx"], 4096);
++    assert_eq!(p["n_ctx"], 4096);
+     assert!(v["data"][0]["meta"]["engine"].is_object());
+     let (s, b) = call(&r, "GET", "/health", None).await;
+     assert_eq!(s, StatusCode::OK);
+-- 
+2.53.0
+

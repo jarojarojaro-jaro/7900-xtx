@@ -30,7 +30,7 @@ All numbers come from `bench/qbench.py`: server-side timing, mean of 2 runs in a
   - It stays in system RAM.
 - **Engine:** [Maggus407/AMD-XTX-Qwen4-Engine](https://github.com/Maggus407/AMD-XTX-Qwen4-Engine), MIT.
   - It is a Rust + Vulkan inference engine written for Qwen4 on the 7900 XTX.
-  - We pin it at base commit `fdb3d1f` and apply the 17 patches in `patches/`.
+  - We pin it at base commit `fdb3d1f` and apply the 18 patches in `patches/`.
   - The patches add the IQ quant types that SC117 needs, faster expert kernels, a 450K context with Q8_0 KV in VRAM, adaptive MTP and the other changes listed below.
 - **Driver:** Mesa RADV 26.2.8 (Vulkan). No ROCm needed.
 - **API:** OpenAI-compatible `/v1/chat/completions` with streaming, plus `/health` and `/metrics`.
@@ -157,7 +157,7 @@ Lower `CTX` if you need VRAM for something else. VRAM use is about 15.5 GB of we
 
 ### Set the same context in your client
 
-The server holds 450 560 tokens, but your agent or chat app does not know that unless you tell it. The server has no llama.cpp `/props` endpoint, and the context size is only in `GET /v1/models` under `data[0].meta.n_ctx`, which many clients do not read. Clients that cannot detect the size fall back to their own default, often 131 072 (128K), and then compact or cut the conversation at 128K although the server has room for 3.4× more.
+The server holds 450 560 tokens, but your agent or chat app may not know that. Before patch 0018 the context size was only in `GET /v1/models` under `data[0].meta.n_ctx`, which many clients do not read. Clients that cannot detect the size fall back to their own default, often 131 072 (128K), and then compact or cut the conversation at 128K although the server has room for 3.4× more. Since patch 0018 the server also reports it as `context_length` and `max_model_len` in `/v1/models` and in `/props`, so clients that read those fields pick it up by themselves. Still check it in your client.
 
 Check what the server holds:
 
@@ -181,6 +181,8 @@ Each step was kept only if the output stayed bit-identical (MD5) and no benchmar
 | S5: kernel shapes for 4 columns, n-gram table populate (0016) | **254.7** | +4.7% |
 
 Patch 0017 adds live counters to `/metrics` (`amd_engine_live_*`). It does not change speed or output.
+
+Patch 0018 reports the context size in every field clients probe for it: `context_length` and `max_model_len` in `/v1/models`, and a llama-server style `/props` with `default_generation_settings.n_ctx`. It does not change speed or output.
 
 ### What did not help (measured and rejected)
 
