@@ -155,6 +155,18 @@ It pins the server to cores 2-5 and reads GPU power from `card0` hwmon. Some con
 
 Lower `CTX` if you need VRAM for something else. VRAM use is about 15.5 GB of weights plus KV that scales with context.
 
+### Set the same context in your client
+
+The server holds 450 560 tokens, but your agent or chat app does not know that unless you tell it. The server has no llama.cpp `/props` endpoint, and the context size is only in `GET /v1/models` under `data[0].meta.n_ctx`, which many clients do not read. Clients that cannot detect the size fall back to their own default, often 131 072 (128K), and then compact or cut the conversation at 128K although the server has room for 3.4× more.
+
+Check what the server holds:
+
+```bash
+curl -s http://127.0.0.1:18796/v1/models | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][0]["meta"]["n_ctx"])'
+```
+
+Then set the context window (often called `context_length`, `contextWindow`, `max_context` or `num_ctx`) in the client to that number, and keep its compaction threshold below it with room for the reply. Example: 450 560 window, compact at about 400 000. If you changed `CTX`, use your value.
+
 ## How we got here
 
 Each step was kept only if the output stayed bit-identical (MD5) and no benchmark axis dropped by more than 3%.
