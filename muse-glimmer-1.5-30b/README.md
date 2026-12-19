@@ -40,6 +40,19 @@ OpenAI-compatible base URL `http://127.0.0.1:8080/v1`, model `muse-glimmer-1.5-3
 
 ## Measurements, 19 Dec 2026
 
+### Cold prefill with DFlash2 active
+
+Server prompt tokens/s, no cached tokens. [Raw measurements](prefill.jsonl). Same `../qwen4-35b-a3b-sc117/bench/long128k.txt` input, first 31,000 / 125,000 characters or the entire file. Actual token counts include the chat template. After warmup, greedy, seed 1, 128 generated tokens. These are not decode speeds at 500K depth.
+
+| Batch / microbatch | 8,187 tokens | 34,172 tokens | 118,551 tokens |
+|---|---:|---:|---:|
+| 512 / 256 (launcher) | 794 | 753 | 629 |
+| 4096 / 256 (optional: change `-b 512` to `-b 4096`) | 801 | 761 | 637 |
+
+The optional setting matched output hashes at all three lengths. Peak 20.81 GiB on the longest optional run. Only one long run per setting; the ~1% difference may be noise. The 1024 / 1024 experiment reached 908 / 864 / 725 but changed output hashes, so it is not the recommended configuration.
+
+### Visible decode
+
 [Two linear controls](results.jsonl), short prompts, warm server, T=0, seed 1, low reasoning, 4096 output budget, no prompt reuse requested. All six ended naturally. Observed peak **20.38 GiB** with a 500,000-token allocation, **not** 500K of input. The public build isolates the two active patches from the development checkout; it has not been independently benchmarked from a clean build.
 
 | English task | Visible decode, tok/s A / B | First visible text, s A / B | Visible tokens |
