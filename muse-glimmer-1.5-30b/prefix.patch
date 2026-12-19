@@ -1,0 +1,19 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1786,7 +1786,13 @@
+             std::vector<float>   probs;
+             std::vector<int32_t> sorted_idx;
+ 
++            // Keep the draft's trained mask width, but only verify a prefix on RDNA3.
++            // Seven proposals plus the anchor fit the half-width WMMA kernel.
++            static const int cap = [] {
++                const char * value = std::getenv("GLIMMER_VERIFY_CAP");
++                return value ? std::atoi(value) : 0;
++            }();
++            const int32_t end = !sample && cap > 0 && cap < n_block_tokens ? cap + 1 : n_block_tokens;
+             int32_t predecessor = 0;
+-            for (int32_t i = 1; i < n_block_tokens; ++i) {
++            for (int32_t i = 1; i < end; ++i) {
+                 const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
+                 const int32_t top_k = selector_top_k;

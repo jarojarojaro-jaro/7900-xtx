@@ -1,0 +1,44 @@
+diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
+--- a/ggml/src/ggml-cuda/mmq-few.cu
++++ b/ggml/src/ggml-cuda/mmq-few.cu
+@@ -1289,12 +1289,13 @@
+     }
+ 
+     // reduce the sums over the warps
++    constexpr int live = mmq_few_wmma_nv<half>();
+     float * buf_sum = buf_sum_mmq_few_wmma;
+     if (threadIdx.y > 0) {
+ #pragma unroll
+-        for (int v = 0; v < 8; ++v) {
+-            buf_sum[((threadIdx.y - 1)*8 + v)*warp_size + threadIdx.x] = sum[v];
++        for (int v = 0; v < live; ++v) {
++            buf_sum[((threadIdx.y - 1)*live + v)*warp_size + threadIdx.x] = sum[v];
+         }
+     }
+     __syncthreads();
+     if (threadIdx.y > 0) {
+@@ -1302,10 +1303,10 @@
+     }
+ #pragma unroll
+     for (int w = 0; w < nwarps - 1; ++w) {
+ #pragma unroll
+-        for (int v = 0; v < 8; ++v) {
+-            sum[v] += buf_sum[(w*8 + v)*warp_size + threadIdx.x];
++        for (int v = 0; v < live; ++v) {
++            sum[v] += buf_sum[(w*live + v)*warp_size + threadIdx.x];
+         }
+     }
+ 
+     const int i = row0 + mmq_few_tile_c::get_j(0);
+@@ -1416,7 +1417,10 @@
+ 
+     const dim3 block_nums((ne01 + MMQ_FEW_NROWS - 1) / MMQ_FEW_NROWS, ne12, ne13);
+     const dim3 block_dims(WARP_SIZE, MMQ_FEW_NWARPS, 1);
+-    const ggml_cuda_kernel_launch_params params(block_nums, block_dims, MMQ_FEW_WMMA_NBYTES_SHARED, stream);
++    // RDNA3 mirrors the C tile: only four accumulators are live for <= 8 columns.
++    const bool compact = half && GGML_CUDA_CC_IS_RDNA3_0(ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
++    const int shared = compact ? MMQ_FEW_WMMA_NBYTES_SHARED/2 : MMQ_FEW_WMMA_NBYTES_SHARED;
++    const ggml_cuda_kernel_launch_params params(block_nums, block_dims, shared, stream);
+     ggml_cuda_kernel_launch(mul_mat_q_few_wmma<type, half>, params,
+         (const char *) src0->data, src1_q, (float *) dst->data,
+         nunits, (int) ne01, (int) ne1, (int64_t) nb01, (int) (nb1/sizeof(float)),

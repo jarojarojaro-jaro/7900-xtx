@@ -1,0 +1,8 @@
+{"label":"code","effort":"low","limit":4096,"total":3666,"finish":"stop","reasoning_chars":438,"visible":3562,"first_s":1.589,"wall":28.007,"visible_tps":134.8,"effective_tps":127.18,"md5":"5edea4250b0581bbcb0301d6a4cc3530","job":"g19engA"}
+{"label":"en","effort":"low","limit":4096,"total":939,"finish":"stop","reasoning_chars":419,"visible":834,"first_s":1.551,"wall":19.238,"visible_tps":47.21,"effective_tps":43.35,"md5":"b6ddfd1b30bb565d7316ebd0b28993ff","job":"g19engA"}
+{"label":"tech","effort":"low","limit":4096,"total":1468,"finish":"stop","reasoning_chars":512,"visible":1356,"first_s":1.991,"wall":19.46,"visible_tps":77.57,"effective_tps":69.68,"md5":"3d316068ec3f426e436b6d820a85dded","job":"g19engA"}
+{"vram":{"samples":361,"peak_bytes":21878583296,"peak_mib":20865,"peak_gib":20.38},"job":"g19engA"}
+{"label":"code","effort":"low","limit":4096,"total":3666,"finish":"stop","reasoning_chars":438,"visible":3562,"first_s":1.589,"wall":27.971,"visible_tps":134.98,"effective_tps":127.35,"md5":"5edea4250b0581bbcb0301d6a4cc3530","job":"g19engB"}
+{"label":"en","effort":"low","limit":4096,"total":939,"finish":"stop","reasoning_chars":419,"visible":834,"first_s":1.549,"wall":19.251,"visible_tps":47.17,"effective_tps":43.32,"md5":"b6ddfd1b30bb565d7316ebd0b28993ff","job":"g19engB"}
+{"label":"tech","effort":"low","limit":4096,"total":1468,"finish":"stop","reasoning_chars":512,"visible":1356,"first_s":1.993,"wall":19.444,"visible_tps":77.64,"effective_tps":69.74,"md5":"3d316068ec3f426e436b6d820a85dded","job":"g19engB"}
+{"vram":{"samples":359,"peak_bytes":21878616064,"peak_mib":20865,"peak_gib":20.38},"job":"g19engB"}
