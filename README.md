@@ -1,14 +1,21 @@
 # Radeon RX 7900 XTX: fast local LLM setups
 
-Setups we run and measure on one AMD Radeon RX 7900 XTX (24 GB, gfx1100, stock clocks). Every section has the exact build, the model files, a start script, our benchmark and raw numbers, so you can reproduce it.
+One stock **RX 7900 XTX · 24 GB · Linux**. Pick a model below. Each folder includes its own build, weight downloads, launcher and measurements. Run one at a time.
 
-| section | model | decode | context | engine |
-|---|---|---:|---:|---|
-| [qwen4-35b-a3b-sc117](qwen4-35b-a3b-sc117/) | Qwen4-35B-A3B SC117 uncensored, GSQ-RCO IQ3_XXS | **254.7 t/s** (2.3× stock llama.cpp) | 450 560 | AMD-XTX-Qwen4-Engine (Vulkan) + 18 patches |
+## [Qwen4 35B-A3B · SC117](qwen4-35b-a3b-sc117/)
 
-Rules for every number here:
-- Same card, factory clocks and power limit.
-- Fixed benchmark (`qbench`).
-- An optimization counts only if the output stays bit-identical (MD5) and no axis gets more than 3% slower.
+Vulkan / RADV · GSQ-RCO IQ3_XXS · adaptive MTP · 450,560-token window.
+The published S5 recipe measured **254.7 tok/s** across four short prompts (median, greedy) and **231.7 tok/s** at 440K depth.
+
+[Build and run Qwen](qwen4-35b-a3b-sc117/README.md) · [Raw results](qwen4-35b-a3b-sc117/results/)
+
+## [Muse Glimmer 1.5 30B](muse-glimmer-1.5-30b/)
+
+llama.cpp / ROCm HIP · Unsloth UD-Q4_K_XL · linear DFlash2 · Q8_0 KV · 500,000-token window.
+Visible decode on short English prompts: **134.8 tok/s** on a Python task, **77.6** on a technical explanation and **47.2** on a story. The window was allocated, not filled.
+
+[Build and run Glimmer](muse-glimmer-1.5-30b/README.md) · [Raw results](muse-glimmer-1.5-30b/results.jsonl)
+
+These are different workloads and timing methods, not a head-to-head ranking. Check the context limit in your client too. Neither setup requires overclocking or power tuning.
 
 Scripts and patches: MIT. Models and engines keep their own licenses (see each section).
