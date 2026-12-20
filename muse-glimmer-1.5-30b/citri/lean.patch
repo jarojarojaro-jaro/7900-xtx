@@ -1,0 +1,18 @@
+--- a/lib/citri/engine/museglimmer15/rx7900xtx/muse_glimmer.rb
++++ b/lib/citri/engine/museglimmer15/rx7900xtx/muse_glimmer.rb
+@@ -337,9 +337,13 @@
+           end
+         elsif kernel >= KERNELS.size && !args[5].zero?
+           rows = args[9]
+-          @gate_up_rows[rows] ||= [reserve(rows*@batch), reserve(rows*@batch)].each { |b| @strides[b] = rows }
++          # Fused schedules never access gate/up. The unfused path uses
++          # fetch(rows), so an unsupported schedule fails before GPU upload.
++          unless ENV['CITRI_FUSED_ONLY'] == '1'
++            @gate_up_rows[rows] ||= [reserve(rows*@batch), reserve(rows*@batch)].each { |b| @strides[b] = rows }
++            @verify_stats[rows] ||= reserve(rows/4*@batch).tap { |b| @strides[b] = rows/4 }
++          end
+           @swiglu_stats[rows] ||= reserve(rows/16*@batch).tap { |b| @strides[b] = rows/16 }
+-          @verify_stats[rows] ||= reserve(rows/4*@batch).tap { |b| @strides[b] = rows/4 }
+           # Zero at setup; muse_verify_int8 clears them after each use.
+           @verify_peaks[rows] ||= reserve(64*@batch).tap { |b| @strides[b] = 64; @zero << [b, 64*@batch] }
+         end

@@ -1,27 +1,41 @@
 # Muse Glimmer 1.5 30B on a single Radeon RX 7900 XTX
 
-Text only, one user. [Unsloth GGUF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/tree/2f2d818a542e31d00203291df69713c8fbbf11bf) with its matching DFlash2 drafter. No second GPU or cloud API. We ran Ubuntu 24.04.5, ROCm core 10.0, gfx1100 at stock settings. This is a source recipe, not a prebuilt binary.
+**Citri / Vulkan is now the default.** On three complete English answers, our previous HIP recipe took 65.93 s. Citri took **49.95 s**, including prompt processing and reasoning. Visible tokens per wall second: **88.71 → 118.50 (+33.6%)**. These are short prompts, not decode at 500K depth.
 
-**20 Dec 2026: 41.09 → 48.86 visible tok/s (+18.9%) at 499,712 input tokens.** Same weights, drafter and Q8_0 KV. [Results and conditions](#long-context-results).
-
-Already running the 19 Dec setup? Stop your server, run `git pull --ff-only` in this folder, then `bash build.sh` and `bash run.sh`. Keep the existing weights. Restarting the old binary alone will not enable the new kernels.
+One user, text only, stock gfx1100, Ubuntu 24.04.5. Both engines use the same [Unsloth UD-Q4_K_XL and DFlash2 Q4_K_M files](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/tree/2f2d818a542e31d00203291df69713c8fbbf11bf) and a 500,000-token window. **The KV formats and answers differ.** If you require Q8_0 KV, keep [HIP](#hip-with-q8_0-kv).
 
 ## Build and launch
 
-Start from a Linux host with working AMDGPU and ROCm HIP development tools. `rocminfo` must show `gfx1100`; check access to `/dev/kfd` and `/dev/dri/render*` before building. Keep the GPU free. The two downloads total 17.57 GB; allow additional space for sources and build files.
+Tested with Mesa RADV 26.2.8 and Ruby 3.2. Use a recent RADV driver, Vulkan 1.3, Ruby 3.2+ and access to `/dev/dri/render*`. Allow 17.57 GB for the two weights plus sources and build files. Keep the GPU free. No system gem installation, second GPU or cloud API.
 
 ```bash
-sudo apt install git cmake build-essential curl libcurl4-openssl-dev python3 util-linux
+sudo apt install git cmake build-essential curl python3 util-linux patch ruby ruby-dev rake libvulkan-dev mesa-vulkan-drivers vulkan-tools glslc spirv-tools
+vulkaninfo --summary
 git clone https://github.com/jarojarojaro-jaro/7900-xtx.git
 cd 7900-xtx/muse-glimmer-1.5-30b
-export ROCM_PATH=/opt/rocm/core-10.0  # change to /opt/rocm on a standard installation
-"$ROCM_PATH/bin/rocminfo" | grep gfx1100
 bash build.sh
 bash download.sh
 bash run.sh
 ```
 
-`build.sh` pins [llama.cpp 075e6c75](https://github.com/ggml-org/llama.cpp/commit/075e6c75d97b12089026c8cfa78256ae3ba183da) and applies three patches. `download.sh` resumes interrupted transfers and checks both SHA-256 digests. If a partial file fails verification, move it aside before retrying. `CPUS=0-3 PORT=8081 bash run.sh` overrides CPU affinity and port. Set the same `PORT` for the benchmark. The server binds to loopback only.
+Upgrading? Stop the server, `git pull --ff-only`, `bash build.sh`, then `bash run.sh`. Reuse `weights/`. `bash download.sh` verifies existing files and resumes partial transfers. Set `JOBS` to change build parallelism (default 2). `CPUS=0-3 PORT=8081 bash run.sh` overrides CPU affinity and port. Use the same `PORT` for `bench.py`. Both servers listen on loopback only.
+
+[Citri engine by Kazuho Oku](https://github.com/kazuho/citri-museglimmer15-rx7900xtx/tree/f7a581b753d9cb679cadb94314a5ae425e43608d) and [API core](https://github.com/kazuho/citri/tree/3d8e7f82), MIT. [Build pins and checksums](citri/build.sh). `unsloth.patch` supplies missing RoPE defaults and checks uniform Q4_K sub-block factors before using the packed matrix kernel. Do not substitute arbitrary Q4_K files. `lean.patch` skips unused intermediate buffers on fused schedules, freeing 654 MiB at batch 256. That lets us run batch 512. The 39 sliding layers use 16-bit KV and 13 full-attention layers use asymmetric 4-bit KV. The 4 GiB prompt checkpoint budget is in system RAM, not VRAM.
+
+## HIP with Q8_0 KV
+
+For the previous engine only, use AMDGPU and ROCm HIP development tools (we used ROCm core 10.0). `rocminfo` must show `gfx1100`; check access to `/dev/kfd` and `/dev/dri/render*`. In the same model folder:
+
+```bash
+sudo apt install libcurl4-openssl-dev
+export ROCM_PATH=/opt/rocm/core-10.0  # change to /opt/rocm on a standard installation
+"$ROCM_PATH/bin/rocminfo" | grep gfx1100
+ENGINE=hip bash build.sh
+bash download.sh
+ENGINE=hip bash run.sh
+```
+
+With `ENGINE=hip`, `build.sh` pins [llama.cpp 075e6c75](https://github.com/ggml-org/llama.cpp/commit/075e6c75d97b12089026c8cfa78256ae3ba183da) and applies three patches. [HIP long-context results](#long-context-results).
 
 ## Check the client, not just the allocation
 
@@ -35,9 +49,25 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: applicatio
 python3 bench.py
 ```
 
-OpenAI-compatible base URL `http://127.0.0.1:8080/v1`, model `muse-glimmer-1.5-30b`. Set **500000** in the client too. Reserve output space inside that budget. `bench.py` checks `/props` before timing. If a client shows an empty reply, inspect the finish reason: reasoning can consume the whole output budget. Use `chat_template_kwargs.reasoning_effort=low`, not just `enable_thinking=false`. Check the startup log for DFlash2 and Q8_0. On OOM, close other GPU users; a reduced window is a different benchmark.
+OpenAI-compatible base URL `http://127.0.0.1:8080/v1`, model `muse-glimmer-1.5-30b`. Set **500000** in the client too. Reserve output space inside that budget. `bench.py` checks `/props` before timing. On Citri, check `engine`, `draft`, `kv` and `prefill_batch` there. The first generation loads the GPU graph. Changing between greedy and sampling can rebuild it, costing about 10 s here. If a reply is empty, check the finish reason: reasoning can consume the output budget. Use `chat_template_kwargs.reasoning_effort=low`, not just `enable_thinking=false`.
 
-## What the patches do
+## English chat results
+
+20 Dec 2026. [Launcher comparison](citri/launchers.jsonl) with the same `bench.py`, warmed servers, one run per setup, seed 1, greedy, low reasoning, DFlash2. All six responses stopped naturally before the 8,192-token cap. The rate below times visible text **after** the first visible chunk. Wall time starts at the request. The headline divides total visible tokens (5,849 vs 5,919) by total time, so Python contributes most of the result. A separate [HIP `updated/english`](long-context.jsonl) vs [Citri](citri/results.jsonl) run gave 88.77 → 118.35 tok/s.
+
+| Task | Visible tok/s, HIP → Citri | First visible text, s | Wall time, s |
+|---|---:|---:|---:|
+| Python LRU + tests | 134.92 → 196.46 | 2.25 → 2.43 | 29.29 → 20.86 |
+| Lighthouse story | 50.84 → 68.11 | 2.01 → 2.31 | 14.65 → 13.58 |
+| B-tree explanation | 77.99 → 111.11 | 2.06 → 1.74 | 21.99 → 15.51 |
+
+Citri finished sooner on all three, but first visible text was later on two. The outputs are not bit-identical. This is not a quality comparison or a minimum speed guarantee. Development builds used the same Vulkan shaders as this recipe but a native extension linked to our existing llama.cpp libraries for vocabulary and GGUF handling. The public build uses Citri's pinned static dependency instead.
+
+## Citri at 499,712 input tokens
+
+[Eight consecutive prefill segments](citri/window.jsonl), one continuous token history with state handed off in RAM, not eight independent prompts. We inserted three unique audit references at offsets 12,453, 241,007 and 482,133 among repeated source excerpts. **3/3 returned in order** in one greedy response. Peak VRAM **23,336 MiB**. The final 4,096 tokens after 495,616 cached took 14.22 s (**288.03 fresh tok/s**). This is in-engine timing excluding restoration, not HTTP time to first visible text. The question differs from the HIP test below. A single retrieval test is not a general quality guarantee.
+
+## What the HIP patches do
 
 * `prefix.patch`: draft 15 proposals in parallel, verify at most seven plus the anchor on the greedy path. Sampling can take a different path. Target weights UD-Q4_K_XL, draft Q4_K_M, both K and V Q8_0 for both models.
 * `lds.patch`: reduce shared memory for the half-width RDNA3 WMMA reduction. HIP graphs and Flash Attention on, one slot, batch 512, microbatch 256. No experimental tree verification: it changed output hashes.
@@ -46,7 +76,7 @@ OpenAI-compatible base URL `http://127.0.0.1:8080/v1`, model `muse-glimmer-1.5-3
 
 ## Long-context results
 
-20 Dec 2026, [raw A/B](long-context.jsonl). One warmed run per configuration, stock RX 7900 XTX, T=0, seed 1, low reasoning, standard target sampler. Baseline: the previous two patches. Updated: all three. No experimental GPU sampler or tree. The measurements used our development builds. The public patch extracts the active paths; we have not independently timed a clean build of this package.
+**HIP only.** 20 Dec 2026, [raw A/B](long-context.jsonl). One warmed run per configuration, stock RX 7900 XTX, T=0, seed 1, low reasoning, standard target sampler. Baseline: the previous two patches. Updated: all three. No experimental GPU sampler or tree. The measurements used our development builds. The public patch extracts the active paths; we have not independently timed a clean build of this package.
 
 | Cached + new input | Visible decode, tok/s before → after | Change | New input, tok/s before → after | First token, ms before → after |
 |---|---:|---:|---:|---:|

@@ -2,6 +2,11 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 root=$PWD
+case ${ENGINE:-citri} in
+  citri) exec bash citri/build.sh ;;
+  hip) ;;
+  *) echo 'Expected ENGINE=citri or ENGINE=hip' >&2; exit 2 ;;
+esac
 rev=075e6c75d97b12089026c8cfa78256ae3ba183da
 export ROCM_PATH=${ROCM_PATH:-/opt/rocm}
 export PATH="$ROCM_PATH/bin:$PATH"

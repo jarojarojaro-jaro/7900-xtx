@@ -11,10 +11,10 @@ The published S5 recipe measured **254.7 tok/s** across four short prompts (medi
 
 ## [Muse Glimmer 1.5 30B](muse-glimmer-1.5-30b/)
 
-llama.cpp / ROCm HIP · Unsloth UD-Q4_K_XL · linear DFlash2 · Q8_0 KV · 500,000-token window.
-**18.9% faster visible decode at 499,712 input tokens:** 41.09 → 48.86 tok/s on the same Python prompt, with matching output IDs. Peak VRAM **20,896 MiB**. This is a warm continuation with 495,616 cached tokens and 4,096 new ones, not a cold prefill rate.
+Citri / Vulkan · Unsloth UD-Q4_K_XL · DFlash2 · mixed 16/4-bit KV · 500,000-token window.
+**88.71 → 118.50 visible tok/s (+33.6%)** including prompt processing and reasoning across three complete, short English tasks. Python visible decode alone: **134.92 → 196.46 tok/s**. Same GGUFs, different KV and outputs. The previous HIP / Q8_0 setup remains available.
 
-[Build and run Glimmer](muse-glimmer-1.5-30b/README.md) · [Long-context results](muse-glimmer-1.5-30b/README.md#long-context-results) · [Raw A/B](muse-glimmer-1.5-30b/long-context.jsonl)
+[Build and run Glimmer](muse-glimmer-1.5-30b/) · [English results](muse-glimmer-1.5-30b/README.md#english-chat-results) · [Raw comparison](muse-glimmer-1.5-30b/citri/launchers.jsonl)
 
 These are different workloads and timing methods, not a head-to-head ranking. Check the context limit in your client too. Neither setup requires overclocking or power tuning.
 

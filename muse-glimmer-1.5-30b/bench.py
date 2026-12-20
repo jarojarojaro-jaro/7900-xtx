@@ -69,4 +69,6 @@ for label, text in [
     ('en', 'Write a story (about 400 words) about an old lighthouse keeper and a signal from a sunken ship.'),
     ("tech", "Explain how a B-tree index works in a relational database: node layout, search, insertion with splits, deletion."),
 ]:
-    measure(base, 'low', 4096, label, text)
+    _, finish, _ = measure(base, 'low', 8192, label, text)
+    if finish != 'stop':
+        raise SystemExit(f'Incomplete answer: {label}: {finish}')

@@ -1,0 +1,66 @@
+diff --git a/lib/citri/engine/museglimmer15/rx7900xtx/gguf.rb b/lib/citri/engine/museglimmer15/rx7900xtx/gguf.rb
+--- a/lib/citri/engine/museglimmer15/rx7900xtx/gguf.rb
++++ b/lib/citri/engine/museglimmer15/rx7900xtx/gguf.rb
+@@ -19,6 +19,12 @@
+           key = string
+           @metadata[key] = value(number(4), keep_array: key.start_with?('dflash.', 'muse-glimmer.'))
+         end
++        # Match llama.cpp 075e6c75 defaults for optional Muse RoPE keys.
++        if @metadata['general.architecture'] == 'muse-glimmer'
++          @metadata['muse-glimmer.rope.dimension_count'] ||= @metadata.fetch('muse-glimmer.attention.key_length')
++          @metadata['muse-glimmer.rope.freq_base_swa'] ||= @metadata.fetch('muse-glimmer.rope.freq_base')
++        end
++
+         count.times do
+           name = string
+           dims = read(8 * number(4)).unpack('Q<*')
+diff --git a/src/compact.c b/src/compact.c
+--- a/src/compact.c
++++ b/src/compact.c
+@@ -13,6 +13,19 @@
+     return v;
+ }
+ 
++// muse_matrix_int8 applies the first scale/min pair to all 256 weights.
++// Reject ordinary Q4_K with different sub-block factors before dispatch.
++static int muse_uniform_q4(const uint8_t *block) {
++    const uint8_t *s = block + 4;
++    const uint32_t scale = s[0] & 63u, minval = s[4] & 63u;
++    const uint32_t repeat = 0x01010101u;
++    // First four pairs: low six bits plus the high two of pairs 4..7.
++    // Last four bytes: low nibbles of those remaining pairs.
++    return word(s) == repeat * (scale | ((scale >> 4) << 6)) &&
++           word(s+4) == repeat * (minval | ((minval >> 4) << 6)) &&
++           word(s+8) == repeat * ((scale & 15u) | ((minval & 15u) << 4));
++}
++
+ static void k_tile(int type, const uint8_t *src, uint32_t *dst, int size) {
+     for (int r=0;r<4;r++) {
+         const uint8_t *b=src+r*size;
+@@ -92,7 +105,8 @@
+     if (cols%256 || rows%4) return -1;
+     size_t block_bytes=ggml_type_size(type);
+     size_t tile_bytes=(1024/ggml_blck_size(type))*block_bytes;
+-    #pragma omp parallel for num_threads(4) if(rows >= 16) schedule(static)
++    int incompatible = 0;
++    #pragma omp parallel for num_threads(4) if(rows >= 16) schedule(static) reduction(|:incompatible)
+     for (int tile=0;tile<rows*(cols/256)/4;tile++) {
+         const uint8_t *in=src+tile*tile_bytes;
+         uint32_t packed[272];
+@@ -110,6 +124,9 @@
+                     for (int j=0;j<4;j++) packed[32*j+8*r+g]=word(b[r].qs+16*g+4*j);
+             }
+         } else if (type==GGML_TYPE_Q4_K || type==GGML_TYPE_Q5_K || type==GGML_TYPE_Q6_K) {
++            if (type==GGML_TYPE_Q4_K)
++                for (int r=0;r<4;r++)
++                    incompatible |= !muse_uniform_q4(in+r*block_bytes);
+             k_tile(type,in,packed,block_bytes);
+         } else {
+             grid_tile(type,in,packed,block_bytes);
+@@ -116,5 +133,5 @@
+         }
+         memcpy((uint8_t *)dst+tile*tile_bytes,packed,tile_bytes);
+     }
+-    return 0;
++    return incompatible ? -1 : 0;
+ }
