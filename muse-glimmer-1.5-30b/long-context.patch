@@ -1,0 +1,157 @@
+diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
+--- a/ggml/src/ggml-cuda/mmq-few.cu
++++ b/ggml/src/ggml-cuda/mmq-few.cu
+@@ -1153,7 +1153,14 @@
+             mmq_few_wmma(C, yf.qs[1], b + i0 + 4);
+ #pragma unroll
+             for (int v = 0; v < mmq_few_wmma_nv<half>(); ++v) {
+-                sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_DS4>(yf, v) * float(C.x[v]*ls);
++#if defined(__gfx1100__)
++                // One Q4_K sub-block: |dot| <= 32*15*128, ls <= 63.
++                // Both inputs fit signed i24. Preserve the full i32 result and FMA order.
++                const int scaled = type == GGML_TYPE_Q4_K ? __mul24(C.x[v], ls) : C.x[v]*ls;
++#else
++                const int scaled = C.x[v]*ls;
++#endif
++                sum_d[v] += mmq_few_wmma_get_d<MMQ_Q8_1_DS_LAYOUT_DS4>(yf, v) * float(scaled);
+                 sum_m[v] += m * mmq_few_wmma_get_sum(yf, v);
+             }
+         }
+diff --git a/ggml/src/ggml-cuda/fattn-mma-f16.cuh b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+--- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
++++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+@@ -571,6 +571,12 @@
+     constexpr int DKQp = GGML_PAD(DKQ, 16);
+     constexpr int DVp  = GGML_PAD(DV, 16);
+ 
++    // A block_q8_0 pointer advances in blocks, not pairs. With a full
++    // 128-wide load the K/V pointer offsets in both loops are always zero.
++    if constexpr (std::is_same_v<T_K, block_q8_0> || std::is_same_v<T_V, block_q8_0>) {
++        static_assert(DKQ == 128 && DV == 128 && nbatch_K2 == 64 && nbatch_V2 == 64);
++        static_assert(!use_sparse && !KV_indirection && nstages == 0);
++    }
+     constexpr bool swz = ggml_cuda_fattn_mma_get_swizzled(DKQ, DV, ncols);
+     constexpr int stride_tile_K = swz ? nbatch_K2 : nbatch_K2 + 4;
+     constexpr int stride_tile_V = V_is_K_view ? stride_tile_K : (swz ? nbatch_V2 : nbatch_V2 + 4);
+@@ -2214,7 +2220,8 @@
+ 
+     const bool async_kv_preload = nstages == 2 && !use_sparse;
+     launch_fattn<DV, ncols1, ncols2, T_K, T_V>
+-        (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, true, true, true, use_sparse, warp_size_host, async_kv_preload);
++        (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, type_K == GGML_TYPE_F16,
++         type_V == GGML_TYPE_F16, true, use_sparse, warp_size_host, async_kv_preload);
+ }
+ 
+ template <int DKQ, int DV, int ncols1, int ncols2, ggml_type type_K = GGML_TYPE_F16, ggml_type type_V = GGML_TYPE_F16>
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -744,6 +744,50 @@
+     }
+ }
+ 
++#ifdef GGML_USE_HIP
++// Preserve the original WMMA shape, but unpack Q8_0 inside the LDS tile.
++static bool glimmer_direct_q8(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    static const bool enabled = getenv("K358_DIRECT") && atoi(getenv("K358_DIRECT")) == 1;
++    if (!enabled || !GGML_CUDA_CC_IS_RDNA3_0(ggml_cuda_info().devices[ctx.device].cc)) {
++        return false;
++    }
++
++    const auto * q = dst->src[0], * k = dst->src[1], * v = dst->src[2];
++    // Larger prompt batches reuse the converted buffers across query tiles.
++    if (q->ne[0] != 128 || q->ne[1] > 16 || q->ne[3] != 1 || !dst->src[3] ||
++        dst->src[5] || dst->src[6] || dst->src[7] || k->ne[1] % 256 || v->ne[1] != k->ne[1]) {
++        return false;
++    }
++    for (const auto * t : {k, v}) {
++        if (t->type != GGML_TYPE_Q8_0 || t->ne[0] != 128 || t->nb[0] != sizeof(block_q8_0)) {
++            return false;
++        }
++        for (int i = 1; i <= 3; ++i) {
++            if (t->nb[i] % sizeof(block_q8_0)) {
++                return false;
++            }
++        }
++    }
++
++    const int h = ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(ggml_cuda_info().devices[ctx.device].cc, dst);
++    if ((h != 4 && h != 8) || q->ne[1]*h <= 16) {
++        return false;
++    }
++    if (h == 8) {
++        if (q->ne[1] <= 4) {
++            ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 4, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
++        } else {
++            ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 8, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
++        }
++    } else if (q->ne[1] <= 8) {
++        ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 8, 4, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
++    } else {
++        ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 16, 4, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
++    }
++    return true;
++}
++#endif
++
+ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const ggml_tensor * K = dst->src[1];
+     const ggml_tensor * V = dst->src[2];
+@@ -1229,6 +1273,11 @@
+             ggml_cuda_flash_attn_ext_vec(ctx, dst);
+             break;
+         case BEST_FATTN_KERNEL_MMA_F16:
++#ifdef GGML_USE_HIP
++            if (glimmer_direct_q8(ctx, dst)) {
++                break;
++            }
++#endif
+             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
+             break;
+     }
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -8,6 +8,7 @@
+ #include <algorithm>
+ #include <cassert>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <limits>
+ #include <map>
+@@ -1733,6 +1734,34 @@
+     const T mask_keep = llama_cast<T>(0.0f);
+     const T mask_drop = llama_cast<T>(-INFINITY);
+ 
++    // Dense, single-sequence global attention. The occupied cells are exactly
++    // [0,used), and the sequence owns them all. Positions need not be sorted:
++    // use the existing (position, cell) index to invalidate only future keys.
++    // Avoid scanning one large sequence bitset per key on each verification.
++    if constexpr (!alibi && !swa && !is_2d) {
++        static const char * mode = std::getenv("K358_MASK");
++        if (mode && std::strcmp(mode, "fast") == 0 && !args.rows && !args.block_uniform && n_stream == 1 &&
++            ubatch->n_seqs_unq == 1 && n_kv >= 4096) {
++            const llama_seq_id seq_id = ubatch->seq_id[0][0];
++            const auto & cells = v_cells.at(seq_to_stream[seq_id]);
++            const auto & ordered = cells.seq_pos_get(seq_id);
++            const uint32_t used = cells.get_used();
++            if (used && used <= n_kv && used == cells.used_max_p1() && used == ordered.size()) {
++                for (int64_t i = 0; i < n_tps; ++i) {
++                    T * row = data + i*n_kv;
++                    std::memset(row, 0, used*sizeof(T));
++                    std::fill(row + used, row + n_kv, mask_drop);
++                    if constexpr (causal) {
++                        for (auto it = ordered.rbegin(); it != ordered.rend() && it->first > ubatch->pos[i]; ++it) {
++                            row[it->second] = mask_drop;
++                        }
++                    }
++                }
++                return;
++            }
++        }
++    }
++
+     // the min position in the batch for each sequence
+     llama_pos seq_pos_min[LLAMA_MAX_SEQ];
+     std::fill(seq_pos_min, seq_pos_min + LLAMA_MAX_SEQ, INT32_MAX);

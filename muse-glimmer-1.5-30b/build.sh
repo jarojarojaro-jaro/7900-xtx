@@ -11,7 +11,7 @@ if [[ ! -d llama.cpp/.git ]]; then
 fi
 cd llama.cpp
 [[ $(git rev-parse HEAD) == "$rev" ]] || { echo 'Wrong llama.cpp revision' >&2; exit 1; }
-for patch in "$root"/{lds,prefix}.patch; do
+for patch in "$root"/{lds,prefix,long-context}.patch; do
   if ! git apply --recount --reverse --check "$patch" 2>/dev/null; then
     git apply --recount "$patch"
   fi

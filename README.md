@@ -12,9 +12,9 @@ The published S5 recipe measured **254.7 tok/s** across four short prompts (medi
 ## [Muse Glimmer 1.5 30B](muse-glimmer-1.5-30b/)
 
 llama.cpp / ROCm HIP · Unsloth UD-Q4_K_XL · linear DFlash2 · Q8_0 KV · 500,000-token window.
-Visible decode on short English prompts: **134.8 tok/s** on a Python task, **77.6** on a technical explanation and **47.2** on a story. The window was allocated, not filled.
+**18.9% faster visible decode at 499,712 input tokens:** 41.09 → 48.86 tok/s on the same Python prompt, with matching output IDs. Peak VRAM **20,896 MiB**. This is a warm continuation with 495,616 cached tokens and 4,096 new ones, not a cold prefill rate.
 
-[Build and run Glimmer](muse-glimmer-1.5-30b/README.md) · [Raw results](muse-glimmer-1.5-30b/results.jsonl)
+[Build and run Glimmer](muse-glimmer-1.5-30b/README.md) · [Long-context results](muse-glimmer-1.5-30b/README.md#long-context-results) · [Raw A/B](muse-glimmer-1.5-30b/long-context.jsonl)
 
 These are different workloads and timing methods, not a head-to-head ranking. Check the context limit in your client too. Neither setup requires overclocking or power tuning.
 
