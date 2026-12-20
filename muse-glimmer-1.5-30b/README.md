@@ -1,8 +1,19 @@
 # Muse Glimmer 1.5 30B on a single Radeon RX 7900 XTX
 
-**Citri / Vulkan is now the default.** On three complete English answers, our previous HIP recipe took 65.93 s. Citri took **49.95 s**, including prompt processing and reasoning. Visible tokens per wall second: **88.71 → 118.50 (+33.6%)**. These are short prompts, not decode at 500K depth.
+**Custom inference infrastructure by enigmalabz, built on Citri / Vulkan.** Three complete English answers took 65.93 s on our previous HIP setup and **49.95 s** on our Citri setup, including prefill and reasoning. That's **88.71 → 118.50 visible tok/s (+33.6%)**. This compares two complete stacks on short prompts, not our patches against stock Citri.
 
 One user, text only, stock gfx1100, Ubuntu 24.04.5. Both engines use the same [Unsloth UD-Q4_K_XL and DFlash2 Q4_K_M files](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/tree/2f2d818a542e31d00203291df69713c8fbbf11bf) and a 500,000-token window. **The KV formats and answers differ.** If you require Q8_0 KV, keep [HIP](#hip-with-q8_0-kv).
+
+## Our custom inference infrastructure
+
+Kazuho Oku wrote the [Citri Vulkan engine](https://github.com/kazuho/citri-museglimmer15-rx7900xtx/tree/f7a581b753d9cb679cadb94314a5ae425e43608d) and [API core](https://github.com/kazuho/citri/tree/3d8e7f82) (MIT). We use Citri's DFlash2 implementation and mixed KV layout: 16-bit KV in 39 sliding layers and asymmetric 4-bit KV in 13 full-attention layers.
+
+Here is what we changed for the RX 7900 XTX:
+
+* **Memory and prefill.** [Our allocation patch](citri/lean.patch) skips unused gate/up buffers and statistics on fused SwiGLU paths. At batch 256, peak VRAM fell from **23,116 to 22,462 MiB**. That freed enough space for batch 512 with the 500K window. On [RFC 9002](https://www.rfc-editor.org/rfc/rfc9002.txt) plus a summary request (21,097 input tokens), prefill rose from **808.15 to 931.43 tok/s (+15.3%)**. We ran 256 → 512 → 256 with the patch, averaging the two controls. All three output hashes matched. [Measurements](citri/prefill.jsonl)
+* **Weight compatibility.** [Our GGUF patch](citri/unsloth.patch) supplies missing RoPE defaults and checks that every Q4_K block has uniform scale and minimum factors before packing. It does not rewrite the downloads. Arbitrary Q4_K files may not work.
+* **Conversation reuse.** We raised Citri's checkpoint budget from 1 to 4 GiB of **system RAM**. After editing a 96,367-token prompt, the server reused **57,344 tokens instead of zero**. The follow-up took **117.02 → 53.07 s**. This saves repeated work rather than making the GPU read faster. [Measurements](citri/edit.jsonl)
+* **Serving and measurement.** [Our API adapter](citri/server.rb) adds `/tokenize`, `/apply-template`, engine details in `/props` and handling for required and named tool calls. The [build](citri/build.sh) pins source archives and checksums. The [benchmark](bench.py) separates visible decode from time spent on the full request.
 
 ## Build and launch
 
@@ -19,8 +30,6 @@ bash run.sh
 ```
 
 Upgrading? Stop the server, `git pull --ff-only`, `bash build.sh`, then `bash run.sh`. Reuse `weights/`. `bash download.sh` verifies existing files and resumes partial transfers. Set `JOBS` to change build parallelism (default 2). `CPUS=0-3 PORT=8081 bash run.sh` overrides CPU affinity and port. Use the same `PORT` for `bench.py`. Both servers listen on loopback only.
-
-[Citri engine by Kazuho Oku](https://github.com/kazuho/citri-museglimmer15-rx7900xtx/tree/f7a581b753d9cb679cadb94314a5ae425e43608d) and [API core](https://github.com/kazuho/citri/tree/3d8e7f82), MIT. [Build pins and checksums](citri/build.sh). `unsloth.patch` supplies missing RoPE defaults and checks uniform Q4_K sub-block factors before using the packed matrix kernel. Do not substitute arbitrary Q4_K files. `lean.patch` skips unused intermediate buffers on fused schedules, freeing 654 MiB at batch 256. That lets us run batch 512. The 39 sliding layers use 16-bit KV and 13 full-attention layers use asymmetric 4-bit KV. The 4 GiB prompt checkpoint budget is in system RAM, not VRAM.
 
 ## HIP with Q8_0 KV
 
