@@ -1,0 +1,47 @@
+<!doctype html>
+<!-- Source of speed.png. Edit DATA, then: bash render.sh -->
+<html lang="en"><meta charset="utf-8"><title>Two big models. One RX 7900 XTX.</title>
+<style>
+@font-face{font-family:Sans;src:url(fonts/mona-sans-latin.woff2);font-weight:200 900;font-stretch:75% 125%}
+@font-face{font-family:Mono;src:url(fonts/martian-mono-latin.woff2);font-weight:100 800;font-stretch:75% 112.5%}
+*{box-sizing:border-box;margin:0}
+body{width:1600px;height:900px;overflow:hidden;background:#050506;color:#edeae3;font-family:Sans,'Noto Sans',sans-serif;padding:52px 60px 40px;display:flex;flex-direction:column;
+ background-image:radial-gradient(900px 420px at 50% -140px,rgba(255,122,26,.16),transparent 70%)}
+header{display:flex;justify-content:space-between;align-items:flex-end}
+h1{font-size:62px;line-height:1.02;font-weight:800;font-stretch:116%;letter-spacing:-.025em}
+.key{display:flex;gap:26px;font:500 17px Mono;color:#bdb9b1;padding-bottom:9px}
+.key i{display:inline-block;width:30px;height:12px;border-radius:6px;margin-right:10px}
+main{flex:1;display:grid;grid-template-columns:1fr 1fr;gap:28px;margin:32px 0 26px}
+section{background:#0e0e11;border:1px solid #26262c;border-radius:24px;padding:28px 34px 26px;display:flex;flex-direction:column}
+h2{font-size:37px;font-weight:760;font-stretch:108%;letter-spacing:-.015em}
+.sub{font-size:20px;color:#9a968f;margin-top:5px}
+.rows{flex:1;display:flex;flex-direction:column;justify-content:space-between;margin-top:24px}
+.top{display:flex;justify-content:space-between;align-items:baseline}
+.name{font-size:26px;font-weight:700}.name small{font-size:18.5px;font-weight:450;color:#9a968f;margin-left:12px}
+.gain{font:700 29px Mono;font-stretch:88%;letter-spacing:-.04em;color:#ffc15a}
+.bar{display:flex;align-items:center;margin-top:8px}
+.bar b{height:16px;border-radius:8px;background:#5b636e;flex:none}
+.bar span{font:500 18px Mono;color:#a3abb5;margin-left:14px;white-space:nowrap}
+.bar.now b{height:32px;border-radius:10px;background:linear-gradient(90deg,#e2401c,#ff7a1a 45%,#ffc15a)}
+.bar.now span{font-weight:700;font-size:33px;font-stretch:90%;letter-spacing:-.04em;color:#edeae3}
+.bar.now em{font:500 16px Mono;color:#9a968f;letter-spacing:0;margin-left:8px}
+footer{display:flex;justify-content:space-between;font-size:18.5px;color:#9a968f}footer b{color:#edeae3;font-weight:650}
+</style>
+<header><h1>Two big models.<br>One RX 7900 XTX.</h1><div class="key"><span><i style="background:#5b636e"></i>our old setup</span><span><i style="background:linear-gradient(90deg,#e2401c,#ff7a1a,#ffc15a)"></i>now</span></div></header>
+<main></main>
+<footer><span><b>Same models, same stock 24 GB card.</b> Average tokens per second, one user, 22 Dec 2026.</span><span>Built on Citri by <b>@kazuho</b>, tuned by <b>enigmalabz</b></span></footer>
+<script>
+const DATA=[
+ {model:'Qwen4 35B',sub:'450K context, under 20 GB of VRAM',rows:[
+  ['Code','guesses ahead and keeps what fits',154.5,386.3],
+  ['Prose','writes twice as fast',113.8,234.4],
+  ['Prefill','reads a long prompt in half the time',1911,3984]]},
+ {model:'Muse Glimmer 1.5 30B',sub:'500K context, fits in 24 GB of VRAM',rows:[
+  ['Code','now guesses up to 15 tokens ahead',114.2,189.6],
+  ['Prose','new engine made for this card',63.1,93.4],
+  ['Prefill','no longer scans empty context',758.2,1105.9]]}];
+const f=n=>Math.round(n).toLocaleString('en-US'), W=455;
+document.querySelector('main').innerHTML=DATA.map(m=>`<section><h2>${m.model}</h2><div class="sub">${m.sub}</div><div class="rows">${m.rows.map(([n,d,a,b])=>
+ `<div><div class="top"><div class="name">${n}<small>${d}</small></div><div class="gain">+${Math.round((b/a-1)*100)}%</div></div>
+ <div class="bar"><b style="width:${W*a/b}px"></b><span>${f(a)}</span></div><div class="bar now"><b style="width:${W}px"></b><span>${f(b)}<em>tok/s</em></span></div></div>`).join('')}</div></section>`).join('');
+</script></html>

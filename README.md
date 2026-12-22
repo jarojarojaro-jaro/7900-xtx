@@ -2,18 +2,20 @@
 
 One stock **RX 7900 XTX · 24 GB · Linux**. Pick a model below. Each folder includes its own build, weight downloads, launcher and measurements. Run one at a time.
 
-| Average tok/s | Code | English prose | Reading a 30K prompt | Window |
-|---|---:|---:|---:|---:|
-| [Qwen4 35B](qwen4-35b-a3b-sc117/citri/) | **386** | **234** | **3,983** | 450K |
-| [Muse Glimmer 1.5 30B](muse-glimmer-1.5-30b/) | **190** | **93** | **1,106** | 500K |
+![Before and now: Qwen4 35B and Muse Glimmer 1.5 30B on one RX 7900 XTX](assets/speed.png)
 
-Same tasks for both, T=0, 22 December 2026. Qwen4 answers without thinking, up to 400 tokens; Glimmer with low reasoning, up to 800. Details in each folder.
+| Average tok/s, our old setup → now | Code | English prose | Reading a 30K prompt | Window |
+|---|---:|---:|---:|---:|
+| [Qwen4 35B](qwen4-35b-a3b-sc117/citri/) | 155 → **386** (+150%) | 114 → **234** (+106%) | 1,911 → **3,984** (+108%) | 450K |
+| [Muse Glimmer 1.5 30B](muse-glimmer-1.5-30b/) | 114 → **190** (+66%) | 63 → **93** (+48%) | 758 → **1,106** (+46%) | 500K |
+
+22 December 2026, stock card, one user, T=0. Old setups: our tuned llama.cpp builds on ROCm / HIP, with the same model files. Code is seven tasks (Python, Rust, Java, JSON and a file edit), prose is three. Qwen4 answers without thinking, up to 400 tokens; Glimmer with low reasoning, up to 800, reasoning included. The old and new engines store context in different formats, so answers differ. Raw results: [Qwen4](qwen4-35b-a3b-sc117/citri/results/), [Glimmer](muse-glimmer-1.5-30b/citri/speed.jsonl). The image is [code](assets/speed.html) too.
 
 ## [Qwen4 35B-A3B · SC117](qwen4-35b-a3b-sc117/)
 
 Vulkan / RADV · GSQ-RCO IQ3_XXS · 450,560-token window with Q8_0 KV in under 20 GiB of VRAM. Two engines, same weights:
 
-* **[DFlash2](qwen4-35b-a3b-sc117/citri/)**, for code and agents. **Python 337, JSON 466, file edits 572 tok/s** at T=0, and nearly the same with sampling. A **custom inference setup by enigmalabz**, built on Kazuho Oku's Citri.
+* **[DFlash2](qwen4-35b-a3b-sc117/citri/)**, for code and agents. **Code 155 → 386, English prose 114 → 234, reading prompts 1,911 → 3,984 tok/s** against our old HIP setup. A **custom inference setup by enigmalabz**, built on Kazuho Oku's Citri.
 * **[MTP](qwen4-35b-a3b-sc117/README.md)**, for other languages and long documents. **259.2 tok/s** across four short prompts (median, greedy) and **234.5 tok/s** at 440K depth.
 
 [Compare them](qwen4-35b-a3b-sc117/citri/README.md) · [Raw results](qwen4-35b-a3b-sc117/citri/results/)
