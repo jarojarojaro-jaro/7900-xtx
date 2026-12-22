@@ -1,0 +1,68 @@
+# Qwen4 35B-A3B SC117 with DFlash2 on one RX 7900 XTX
+
+**The fast lane for code.** Same weights, same 450,560-token window and same Q8_0 KV cache as our [MTP setup](../README.md), but with the DFlash2 drafter and our sampling patch: **+20 to 23%** overall and **+29 to 35%** on code, JSON and edits.
+
+**Custom inference setup by enigmalabz, built on [Citri](https://github.com/kazuho/citri-qwen4-rx7900xtx) by Kazuho Oku**, who wrote the Vulkan engine and its DFlash2 decoding (MIT).
+
+| Decode, tok/s, MTP → DFlash2 | T=0 | T=0.7 | T=1.0 |
+|---|---:|---:|---:|
+| Editing a file | 353 → **572** | 353 → **545** | 355 → **571** |
+| JSON | 312 → **466** | 318 → **459** | 320 → **460** |
+| Python | 280 → **337** | 267 → **335** | 263 → **363** |
+| Rust | 282 → **310** | 281 → **337** | 277 → **311** |
+| Java | 275 → **303** | 280 → **332** | 267 → **323** |
+| Code with thinking on | 250 → **292** | 237 → **294** | 223 → **247** |
+| English prose | 215 → **234** | 214 → **228** | 212 → **239** |
+| All of the above | 265 → **318** | 260 → **320** | 255 → **311** |
+| Polish prose | **198** → 157 | **198** → 159 | **194** → 173 |
+
+22 December 2026, stock card, one user. Two runs per engine in alternating order, up to 400 tokens per answer, server-side rates weighted by tokens. [Raw results](results/).
+
+| Long chats, T=0, code and English | 8K | 32K | 128K | 440K |
+|---|---:|---:|---:|---:|
+| Decode, tok/s | 263 → **339** | 247 → **263** | 246 → **250** | 227 → **255** |
+| Next question on the same text, first token, s | 0.6 → **0.1** | 0.7 → **0.2** | 0.7 → **0.4** | 1.4 → **0.5** |
+| First read of the text, s | **2.4** → 3.1 | **7.3** → 8.2 | **27.6** → 32.4 | **113.3** → 128.8 |
+
+One run per length. The MTP engine reads new text faster: about 4% more tok/s at 128K, where it also had 14K tokens cached, and 14% at 440K. Both engines found a code hidden in the middle of the 8K, 128K and 440K texts, and both missed the 32K one. Peak VRAM 19,567 MiB.
+
+**Pick this one** for coding, structured output, edits and long sessions. **Pick [MTP](../README.md)** for Polish, for languages the drafter does not know well, or if you mostly send one long document at a time.
+
+## What we changed
+
+* **Better drafting at any temperature.** Citri chooses how many tokens to draft by their expected value only when decoding greedily. At other temperatures it drafted almost the full window every time and threw most of it away. [`sampled-window.patch`](sampled-window.patch) decides token by token whether one more is worth its time, and learns from what the current text accepts. In a paired test against unpatched Citri: **279 → 313 tok/s at T=0.7 (+12%)** and **282 → 314 at T=1.0 (+11%)**, Polish excluded. The output distribution stays the target model's: the rule sees only tokens already drawn, and [a statistical test](sampled_window_test.rb) checks it.
+* **Going back to a long chat.** [`live-fork.patch`](live-fork.patch) keeps the original conversation in system RAM when you edit a message or ask a side question. Returning to a 121K-token chat took 0.8 s, against 30 s for reading it again.
+* **Our weights.** Two small patches let the engine use Unsloth's n-gram table from the main setup, so you download it once.
+* **Serving.** [`server.rb`](server.rb) adds forced and named tool calls.
+
+At T=0 the window width follows measured time, so a repeated prompt can give a slightly different answer. The MTP engine repeats exactly.
+
+## Build and run
+
+You need everything from the [main setup](../README.md#setup-step-by-step) except Rust: Mesa RADV 26.2.8 or newer, and enough RAM for the 21.8 GB n-gram table plus up to 8 GB of saved chats (we have 64 GB).
+
+```bash
+sudo apt install git cmake build-essential curl patch xz-utils ruby ruby-dev rake libvulkan-dev mesa-vulkan-drivers vulkan-tools glslc spirv-tools
+git clone https://github.com/jarojarojaro-jaro/7900-xtx.git
+cd 7900-xtx/qwen4-35b-a3b-sc117
+MODELS=$HOME/models/qwen4 ./scripts/download-model.sh    # skip if you already run the MTP setup
+cd citri
+bash build.sh
+bash download-drafter.sh                                 # 0.8 GB
+bash run.sh
+```
+
+The shaders need `glslc` from shaderc 2025.2 or later. Ubuntu 24.04 has an older one, so `build.sh` then downloads the Vulkan SDK (367 MB) and takes only the compiler from it. `JOBS` sets build parallelism (default 2). `PORT`, `CTX`, `CPUS`, `MODELS` and `CACHE_MIB` override the launcher.
+
+```bash
+curl -fsS http://127.0.0.1:18796/health
+python3 bench.py 18796        # add 0.7 or 1.0 for another temperature
+```
+
+OpenAI-compatible base URL `http://127.0.0.1:18796/v1`, model `qwen4-sc117`. **Set 450560 in your client too.** Switching between T=0 and other temperatures rebuilds the GPU graph, about 7 s, so keep one temperature per session.
+
+## What we verified
+
+This folder builds from scratch on Ubuntu 24.04, and the same scripts, with the downloaded drafter, ran on our card: Python 352, JSON 477 and file edits 586 tok/s at T=0; 345, 451 and 534 at T=0.7 (one run each of `bench.py`). On that machine Ruby and the Vulkan loader were already unpacked, so the `apt` line was tested only on the build machine.
+
+Patches: MIT, like Citri. Weights and drafter keep their own licenses.

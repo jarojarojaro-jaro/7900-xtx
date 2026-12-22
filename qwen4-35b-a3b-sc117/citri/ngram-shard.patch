@@ -1,0 +1,10 @@
+--- a/lib/citri/engine/qwen4/rx7900xtx/qwen4.rb
++++ b/lib/citri/engine/qwen4/rx7900xtx/qwen4.rb
+@@ -1107,7 +1107,6 @@
+       @copies = model.metadata.fetch('qwen4exp.hyper_connection.count')
+       shard_path = model.path.sub(/-00001-of-00002\.gguf\z/, '-00002-of-00002.gguf')
+       shard = GGUF.new(shard_path)
+-      raise 'expected second Qwen4 shard' unless shard.metadata['split.no'] == 1
+       @table = shard.tensors.fetch('per_layer_token_embd.weight')
+       @multipliers, @offsets, @sizes, @per_gram, @eos = %w[layer_multipliers head_offsets head_vocab_sizes heads_per_ngram eos_token_id].map { |k| model.metadata.fetch("qwen4exp.ple.#{k}") }
+       depth = @multipliers.size-1

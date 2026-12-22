@@ -1,0 +1,34 @@
+--- a/lib/citri/prompt_cache.rb
++++ b/lib/citri/prompt_cache.rb
+@@ -249,7 +249,10 @@
+       if best
+         @parked.delete_if { |entry| entry.equal?(best) }
+         resume(best,position)
+-      elsif !live.empty? && (key != @key || (reuse && !key && active*2 < live.size))
++      elsif !live.empty? && (key != @key || (reuse && !key && active*2 < live.size) ||
++                             (reuse && live.size-active > SPACING))
++        # Rewinding the live sequence in place would drop its tail. Park it when
++        # returning to it would cost more than one checkpoint gap to read again.
+         park
+       end
+       if !best && key != @key
+@@ -288,8 +291,18 @@
+       entry.checkpoints.each_value { |slot,_| @spill.release(slot.first) }
+     end
+ 
++    # Under memory pressure drop the oldest entry's rollback points before its
++    # history: the KV and the state at its end still save the whole re-read.
+     def trim_parked(count, reserved_bytes)
+-      discard(@parked.shift) while !@parked.empty? && (@parked.size > count || parked_bytes+reserved_bytes > @budget)
++      discard(@parked.shift) while @parked.size > count
++      while !@parked.empty? && parked_bytes+reserved_bytes > @budget
++        entry = @parked.first
++        position = entry.checkpoints.keys.find { |n| n != entry.tokens.size }
++        next discard(@parked.shift) unless position
++        slot, = entry.checkpoints.delete(position)
++        @spill.release(slot.first) if @file_backed
++        entry.bytes -= state_bytes
++      end
+     end
+ 
+     def park(max_entries = @session_limit-1)

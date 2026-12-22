@@ -4,10 +4,12 @@ One stock **RX 7900 XTX · 24 GB · Linux**. Pick a model below. Each folder inc
 
 ## [Qwen4 35B-A3B · SC117](qwen4-35b-a3b-sc117/)
 
-Vulkan / RADV · GSQ-RCO IQ3_XXS · adaptive MTP · 450,560-token window.
-**259.2 tok/s** across four short prompts (median, greedy) and **234.5 tok/s** at 440K depth. The full window now fits in 19.5 GiB of VRAM.
+Vulkan / RADV · GSQ-RCO IQ3_XXS · 450,560-token window with Q8_0 KV in under 20 GiB of VRAM. Two engines, same weights:
 
-[Build and run Qwen4](qwen4-35b-a3b-sc117/README.md) · [Raw results](qwen4-35b-a3b-sc117/results/)
+* **[DFlash2](qwen4-35b-a3b-sc117/citri/)**, for code and agents. **Python 337, JSON 466, file edits 572 tok/s** at T=0, and nearly the same with sampling. A **custom inference setup by enigmalabz**, built on Kazuho Oku's Citri.
+* **[MTP](qwen4-35b-a3b-sc117/README.md)**, for other languages and long documents. **259.2 tok/s** across four short prompts (median, greedy) and **234.5 tok/s** at 440K depth.
+
+[Compare them](qwen4-35b-a3b-sc117/citri/README.md) · [Raw results](qwen4-35b-a3b-sc117/citri/results/)
 
 ## [Muse Glimmer 1.5 30B](muse-glimmer-1.5-30b/)
 

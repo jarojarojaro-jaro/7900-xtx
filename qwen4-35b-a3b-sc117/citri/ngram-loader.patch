@@ -1,0 +1,11 @@
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -692,7 +692,7 @@
+                     throw std::runtime_error(format("invalid type for %s in GGUF split %s", kv_split_no.c_str(), fname_split));
+                 }
+                 const uint16_t idx_gguf = gguf_get_val_u16(ctx_gguf.get(), kid);
+-                if (idx_gguf != idx) {
++                if (idx_gguf != idx && !is_ple_only(ctx_gguf.get())) {
+                     throw std::runtime_error(format("invalid split file idx: %d (file: %s), expected %zu", idx_gguf, fname_split, idx));
+                 }
+                 if (skip_shard_order_validation && is_ple_only(ctx_gguf.get())) {

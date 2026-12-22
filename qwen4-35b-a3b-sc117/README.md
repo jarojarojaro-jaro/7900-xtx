@@ -1,5 +1,7 @@
 # Qwen4-35B-A3B (SC117 uncensored) on one RX 7900 XTX: 259 t/s, 450K context
 
+> **Writing code? Use the [DFlash2 setup](citri/).** Same weights and window: 335 to 363 tok/s on Python, about 460 on JSON, 545 to 572 on file edits. The setup on this page (MTP) stays faster for Polish and for reading long documents.
+
 One consumer Radeon, factory clocks, a 35B MoE model with a 450 560-token context fully in VRAM:
 
 | what | result |
@@ -193,7 +195,6 @@ Patch 0018 reports the context size in every field clients probe for it: `contex
 - **IQ3_S expanded lookup table in LDS:** −3.9%.
 - **A "quiet tail" draft window:** not bit-identical.
 - **Smaller MTP margins (0,0.25,0.5 and others):** no win on English.
-- **DFlash2 drafter instead of MTP:** tested in Kazuho Oku's [Citri](https://github.com/kazuho/citri-qwen4-rx7900xtx) with the same weights and window: +17% on Python and +50% on JSON, but −26% on Polish and −21% at 128K. We kept MTP.
 - **More draft columns:** the 4-column verify window is the limit, since every extra token costs about 1.8 ms.
 
 ## Credits and licenses

@@ -1,0 +1,105 @@
+diff -r /tmp/w4.orig/lib/citri/engine/qwen4/rx7900xtx/dflash2.rb lib/citri/engine/qwen4/rx7900xtx/dflash2.rb
+--- a/lib/citri/engine/qwen4/rx7900xtx/dflash2.rb
++++ b/lib/citri/engine/qwen4/rx7900xtx/dflash2.rb
+@@ -61,6 +61,45 @@
+       def cost(n) = @cost[n] || @unit*RELATIVE_COST.fetch(n)
+     end
+ 
++    # The same trade for sampled decoding. Whether to draw another proposal may
++    # depend only on the tokens drawn before it, or the retained draws would no
++    # longer follow q; so decide one proposal at a time, projecting the rest.
++    class SampledWindow < AdaptiveWindow
++      AHEAD = 0.8 # confidence assumed for proposals not reached yet
++      SHARPEN = 0.85 # draft temperature relative to the target's
++
++      def start
++        @survival = @expected = 1.0
++        @selected = []
++      end
++
++      def draw?(p)
++        i = @selected.size
++        hit = keep(p)
++        survival, expected, best = @survival, @expected, 0.0
++        i.upto(6) do |m|
++          survival *= m == i ? hit : AHEAD
++          expected += survival
++          best = [best, expected / relative(m+1)].max
++        end
++        return false if best <= @expected / relative(i)
++        @survival *= hit
++        @expected += @survival
++        @selected << p
++        true
++      end
++
++      private
++
++      # Confidence overstates acceptance; correct it by what this text accepted.
++      def keep(p)
++        bin = bucket(p)
++        (@hits[bin] + 6*p**1.4) / (@seen[bin] + 6)
++      end
++
++      def relative(n) = @unit ? cost(n) : RELATIVE_COST.fetch(n)
++    end
++
+     def self.decode(v, handle, vocab, anchor, limit, capacity, width, sampling, rng, draft_rng, confidence, adaptive)
+       rounds = emitted = proposed = accepted = 0
+       elapsed = Hash.new(0.0)
+@@ -109,6 +148,9 @@
+       raw = handle.lattice(pos,anchor)
+       predecessor = 0
+       proposals = []
++      window = adaptive if adaptive.is_a?(SampledWindow)
++      adaptive = nil if window
++      window&.start
+       confidences = [] if adaptive
+       (width-1).times do |i|
+         ids = raw.byteslice(i*1088,64).unpack('e16').map(&:to_i)
+@@ -117,8 +159,15 @@
+         # follow the q used by the rejection sampler. In greedy mode use the
+         # untempered distribution for the confidence test.
+         temp = sampling.temperature
+-        q = Sampling.distribution(ids,logits,temp)
+-        if adaptive || min_confidence.positive?
++        if window
++          # Any q keeps the target distribution. A sharper q inside the target's
++          # nucleus overlaps it more, so more proposals survive.
++          break unless window.draw?(Sampling.distribution(ids,logits,1.0).values.max)
++          q = Sampling.nucleus(ids,logits,temp*SampledWindow::SHARPEN,sampling.top_p)
++        else
++          q = Sampling.distribution(ids,logits,temp)
++        end
++        if !window && (adaptive || min_confidence.positive?)
+           confidence = temp.zero? ? Sampling.distribution(ids,logits,1.0).values.max : q.values.max
+           break if !adaptive && confidence < min_confidence
+           confidences << confidence if adaptive
+diff -r /tmp/w4.orig/lib/citri/engine/qwen4/rx7900xtx/prompt_cache.rb lib/citri/engine/qwen4/rx7900xtx/prompt_cache.rb
+--- a/lib/citri/engine/qwen4/rx7900xtx/prompt_cache.rb
++++ b/lib/citri/engine/qwen4/rx7900xtx/prompt_cache.rb
+@@ -87,7 +87,7 @@
+       @drafter&.inject(boundary,1,defer:true)
+       timings&.finish_prompt
+       if @drafter
+-        adaptive = DFlash2::AdaptiveWindow.new if sampling.greedy_throughout?
++        adaptive = sampling.greedy_throughout? ? DFlash2::AdaptiveWindow.new : DFlash2::SampledWindow.new
+         _,_,drafted,accepted, = DFlash2.decode(@target,@drafter,@vocab,token,limit,@capacity,8,sampling,rng,
+                                                Random.new(seed ^ 0x85ebca6b),0.35,adaptive,&emit)
+         timings&.record_drafts(drafted,accepted)
+diff -r /tmp/w4.orig/lib/citri/engine/qwen4/rx7900xtx/sampling.rb lib/citri/engine/qwen4/rx7900xtx/sampling.rb
+--- a/lib/citri/engine/qwen4/rx7900xtx/sampling.rb
++++ b/lib/citri/engine/qwen4/rx7900xtx/sampling.rb
+@@ -69,6 +69,12 @@
+       probs.transform_values { |v| v/count }
+     end
+ 
++    # Sampling.distribution for candidates in any order.
++    def self.nucleus(ids, logits, temp, top_p)
++      order = logits.each_index.sort_by { |i| -logits[i] }
++      distribution(ids.values_at(*order), logits.values_at(*order), temp, top_p)
++    end
++
+     def target(row)
+       ids, logits = row.unpack('L<e'*(row.bytesize/8)).each_slice(2).to_a.transpose
+       Sampling.distribution(ids,logits,@temperature,@top_p,@min_p)
