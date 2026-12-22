@@ -2,12 +2,12 @@
 
 | Average tok/s | Our HIP setup | Now |
 |---|---:|---:|
-| **Code** | 114 | **190** |
-| **English prose** | 63 | **93** |
-| **Reading a 30K-token prompt** | 758 | **1,106** |
+| **Code** | 114 | **202** |
+| **English prose** | 63 | **98** |
+| **Reading a 30K-token prompt** | 758 | **1,105** |
 | Reading a 119K-token prompt | 631 | **914** |
 
-500,000-token window, one stock 24 GB card, DFlash2 drafting. 22 December 2026, T=0, low reasoning, one user. Code is seven tasks (Python, Rust, Java, JSON and a file edit), prose is three. Up to 800 tokens per answer, reasoning included, server-side rates weighted by tokens. One run per engine. [Raw results](citri/speed.jsonl)
+500,000-token window, one stock 24 GB card, DFlash2 drafting. 23 December 2026, T=0, low reasoning, one user. Code is seven tasks (Python, Rust, Java, JSON and a file edit), prose is three. Up to 800 tokens per answer, reasoning included, server-side rates weighted by tokens. One run per engine. Raw results: [now](citri/common-test.jsonl), [HIP and the 119K row](citri/speed.jsonl)
 
 **Custom inference setup by enigmalabz, built on [Citri](https://github.com/kazuho/citri-museglimmer15-rx7900xtx) by Kazuho Oku**, who wrote the Vulkan engine and its DFlash2 decoding (MIT). Both setups use the same [Unsloth UD-Q4_K_XL and DFlash2 Q4_K_M files](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/tree/2f2d818a542e31d00203291df69713c8fbbf11bf). **The KV formats differ**: Citri keeps 16-bit KV in 39 sliding layers and 4-bit KV in 13 full-attention layers, so the answers differ too. If you require Q8_0 KV, keep [HIP](#hip-with-q8_0-kv).
 
@@ -15,11 +15,12 @@
 
 * **Reading prompts, +21% at 30K and +16% at 119K** over our Citri build from 20 December. Attention used to be split across the whole 500K window, even the empty part. Now the splits follow the prompt. The prompt batch also grew from 512 to 1,024 tokens.
 * **Longer drafts.** The drafter forecasts 15 tokens, but the engine used 7. It now verifies up to 15 when the text accepts them, and picks the length from what recent text accepted. Over three seeds at T=0.7: **code 173 → 187 (+8%)**, of which JSON 211 → 253 and file edits 229 → 299. Python, Rust, Java and prose stayed about the same. The rule sees only tokens already drawn, so sampling keeps the target model's distribution, and [a statistical test](citri/block_window_test.rb) checks it.
+* **Cheaper long drafts, +10% on code, JSON and edits.** Before every matrix product the shader compiler took packed weights apart byte by byte and rebuilt them: 493 permutes for 32 products. [`whole-words.patch`](citri/whole-words.patch) assigns whole words instead. Checking 16 drafted tokens went from 31.7 to 26.8 ms with the same logits. The other points here were measured before it.
 * **Faster follow-ups.** A new question about the same 30K-token text starts in **0.6 s instead of 7 s**, and a short chat in 0.37 s instead of 0.55 s. Short remainders no longer run a whole padded batch.
 * **Going back to a long chat.** Editing an earlier message or asking a side question used to throw away the end of the conversation. Now it stays in system RAM. On a 96K-token chat, first text after going back came in **1.8 s** after an edit and 2.0 s after a side question, against 100.6 s for reading it again. All answers were right. [Measurements](citri/branch.jsonl)
 * **Serving.** [Our API adapter](citri/server.rb) adds `/tokenize`, `/apply-template`, engine details in `/props` and required or named tool calls.
 
-The engine changes are in [`speed.patch`](citri/speed.patch), the cache changes in [`live-fork.patch`](citri/live-fork.patch).
+The other engine changes are in [`speed.patch`](citri/speed.patch), the cache changes in [`live-fork.patch`](citri/live-fork.patch).
 
 ## Near the end of the window
 

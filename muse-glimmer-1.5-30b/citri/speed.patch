@@ -58,7 +58,7 @@ index dbf2c38..74ca0e6 100644
 +      COUNTS = [*0..7, 9, 11, 13, 15].freeze
 +      # Milliseconds of a round on the RX 7900 XTX with a short forecast; a
 +      # long one takes FORECAST more. All are learned online.
-+      ROUND = {0=>27.0, 1=>27.6, 2=>27.9, 3=>28.1, 4=>29.6, 5=>29.8, 6=>29.9, 7=>30.0, 9=>36.6, 11=>36.9, 13=>36.9, 15=>37.0}.freeze
++      ROUND = {0=>27.0, 1=>27.6, 2=>27.9, 3=>28.1, 4=>29.6, 5=>29.8, 6=>29.9, 7=>30.0, 9=>31.9, 11=>32.1, 13=>32.1, 15=>32.2}.freeze
 +      FORECAST = 0.9
 +      LONG_AFTER = 2.0 # recent accepted proposals per round that make a long forecast pay
 +      AHEAD = 0.8      # confidence assumed for proposals not reached yet

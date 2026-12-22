@@ -1,0 +1,5 @@
+# tokens, tokens/s before -> after, same script
+32750 4050 4246
+126K 4111 4314
+439976 3941 4127
+MD5 of all K/V and recurrent state after 32751 and 128K tokens: identical

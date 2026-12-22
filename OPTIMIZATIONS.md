@@ -16,6 +16,7 @@ Each row was measured on its own, before and after that one change. The rows do 
 | Kernels reshaped for this model | Workgroup shapes for 4 columns, shared weight reads, wider mixer groups, mapped n-gram table | **+7%** | decode, T=0, 243.2 → 259.2 | [0016](qwen4-35b-a3b-sc117/patches/0016-Populate-n-gram-table-and-profile-4-columns.patch), [0019](qwen4-35b-a3b-sc117/patches/0019-S6-share-adjacent-IQ3_S-expert-reads-and-mix-8-posit.patch) |
 | Copying straight from your file | Drafts are taken from matching text in the prompt | **+6%** | rewriting a file | [0015](qwen4-35b-a3b-sc117/patches/0015-Adaptive-MTP-and-bounded-hybrid-suffix.patch) |
 | Expert steps merged into one pass | Gate, up and SwiGLU in one dispatch: 78 fewer per window | **+4%** | decode, T=0, 231.1 → 239.9 | [0012](qwen4-35b-a3b-sc117/patches/0012-Add-AMD_ENGINE_MVR_IQ_FUSED_GU-1-fused-MoE-gate-up-s.patch) |
+| Loading ahead | The next weights and inputs travel while the card multiplies the current ones, and shared-memory rows are 34 words apart | **+4.9%** | reading 128K tokens, 4,111 → 4,314 tok/s; +4.7% at 440K; same state checksums | [load-ahead.patch](qwen4-35b-a3b-sc117/citri/load-ahead.patch) |
 | Embeddings moved to system RAM | The token table sits in RAM instead of VRAM | **−970 MiB** | peak VRAM, same answers and speed | [0020](qwen4-35b-a3b-sc117/patches/0020-Add-AMD_ENGINE_EMBED_HOST-1-token-embeddings-in-host.patch) |
 
 ## Muse Glimmer 1.5 30B
@@ -26,6 +27,7 @@ Each row was measured on its own, before and after that one change. The rows do 
 | Reading the 8-bit cache directly | Verification unpacks Q8_0 keys and values inside the matrix tile instead of converting the whole history first, plus a cheaper mask (HIP) | **+18%** | decode with 496K tokens in context | [long-context.patch](muse-glimmer-1.5-30b/long-context.patch) |
 | Leaner memory plan, 2× batches | No buffers for steps the engine already fuses, so 512-token batches fit | **+15%** | reading 21K tokens, 808 → 931 tok/s | [citri](muse-glimmer-1.5-30b/citri/) |
 | Attention split by prompt, not window | 16 parts of the filled history instead of 62 of the whole window | **+10.5%** | reading 64K tokens, 955 → 1,055 tok/s | [speed.patch](muse-glimmer-1.5-30b/citri/speed.patch) |
+| Whole words instead of bytes | The compiler took packed bytes apart and rebuilt them before every matrix product; one line stops it. Checking 16 drafted tokens: 31.7 → 26.8 ms | **+10%** | code, JSON and a file edit, T=0, 182 → 200 | [whole-words.patch](muse-glimmer-1.5-30b/citri/whole-words.patch) |
 | Batches doubled again | 512 → 1,024 tokens | **+8%** | reading, 928 → 1,001 tok/s | [speed.patch](muse-glimmer-1.5-30b/citri/speed.patch) |
 | Drafting up to 15 tokens ahead | The length follows what recent text accepted | **+8%** | code, T=0.7, three seeds, 173 → 187 | [speed.patch](muse-glimmer-1.5-30b/citri/speed.patch) |
 | 24-bit integer math | A cheaper multiply where the numbers fit in 24 bits (HIP) | **+3%** | decode, three tasks | [long-context.patch](muse-glimmer-1.5-30b/long-context.patch) |
@@ -40,18 +42,18 @@ The engines are not written from scratch: each folder names the project it build
 
 | Average tok/s, before → now | Code | English prose | Reading a 30K prompt | Window |
 |---|---:|---:|---:|---:|
-| [Qwen4 35B](qwen4-35b-a3b-sc117/citri/) | 300 → **386** (+29%) | 215 → **234** (+9%) | 4,215 → **3,984** (−5%) | 450K |
-| [Muse Glimmer 1.5 30B](muse-glimmer-1.5-30b/) | 114 → **190** (+66%) | 63 → **93** (+48%) | 758 → **1,106** (+46%) | 500K |
+| [Qwen4 35B](qwen4-35b-a3b-sc117/citri/) | 300 → **386** (+29%) | 215 → **234** (+9%) | 4,215 → **4,109** (−3%) | 450K |
+| [Muse Glimmer 1.5 30B](muse-glimmer-1.5-30b/) | 114 → **202** (+77%) | 63 → **98** (+56%) | 758 → **1,105** (+46%) | 500K |
 
-22 December 2026, stock card, one user, T=0. **Before** is what we showed last for each model: the [Vulkan + MTP setup](qwen4-35b-a3b-sc117/README.md) for Qwen4, first posted on 12 December, and our [HIP setup](muse-glimmer-1.5-30b/README.md#hip-with-q8_0-kv) for Glimmer from 19 and 20 December. Both were measured again today on the same tasks as the new setups, so these averages differ from the headline numbers we posted back then (254 tok/s for Qwen4, 135 on Python for Glimmer).
+22 and 23 December 2026, stock card, one user, T=0. The chart shows the state of 22 December, before the last two changes. **Before** is what we showed last for each model: the [Vulkan + MTP setup](qwen4-35b-a3b-sc117/README.md) for Qwen4, first posted on 12 December, and our [HIP setup](muse-glimmer-1.5-30b/README.md#hip-with-q8_0-kv) for Glimmer from 19 and 20 December. Both were measured again today on the same tasks as the new setups, so these averages differ from the headline numbers we posted back then (254 tok/s for Qwen4, 135 on Python for Glimmer).
 
-Code is seven tasks (Python, Rust, Java, JSON and a file edit), prose is three. Qwen4 answers without thinking, up to 400 tokens; Glimmer with low reasoning, up to 800, reasoning included. Answers differ between setups. Raw results: [Qwen4](qwen4-35b-a3b-sc117/citri/results/), [Glimmer](muse-glimmer-1.5-30b/citri/speed.jsonl).
+Code is seven tasks (Python, Rust, Java, JSON and a file edit), prose is three. Qwen4 answers without thinking, up to 400 tokens; Glimmer with low reasoning, up to 800, reasoning included. Answers differ between setups. Raw results: [Qwen4](qwen4-35b-a3b-sc117/citri/results/), [Glimmer](muse-glimmer-1.5-30b/citri/common-test.jsonl).
 
 | Long context and waiting, before → now | Qwen4 35B | Muse Glimmer 1.5 30B |
 |---|---:|---:|
 | Decode with a long history, code and English | 227 → **255** tok/s at 440K | 61 → **94** tok/s at 119K |
-| Reading a long prompt | 3,934 → 3,962 tok/s at 440K | 631 → **914** tok/s at 119K |
-| First token, new 30K prompt | **7.3** → 8.2 s | 40.0 → **27.5** s |
+| Reading a long prompt | 3,934 → **4,127** tok/s at 440K | 631 → **914** tok/s at 119K |
+| First token, new 30K prompt | **7.3** → 8.0 s | 40.0 → **27.5** s |
 | First token, next question on the same text | 1.37 → **0.55** s at 440K | **0.34** → 0.58 s at 30K |
 
 One run per length. The 440K reading rates come from each engine's own timer, everything else from the same client. For Qwen4 the 30K row is 32.8K tokens, 2K of them cached in the old setup.

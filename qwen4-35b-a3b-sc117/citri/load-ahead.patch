@@ -1,0 +1,192 @@
+diff --git a/shaders/qwen4_dense_wmma.comp b/shaders/qwen4_dense_wmma.comp
+index 9fa00b2..6fbd4c0 100644
+--- a/shaders/qwen4_dense_wmma.comp
++++ b/shaders/qwen4_dense_wmma.comp
+@@ -22,9 +22,33 @@ layout(push_constant) uniform Params {uint x,qx,outvec,cols,a,b,residual,inv,tab
+ #include "tile_dot.glsl"
+ layout(constant_id=0) const uint format=44;
+ #endif
++// Rows of 32 words plus 2: eight-byte aligned, and neighbouring rows start in
++// different banks. 36 and 40 were slower, odd strides halved the speed.
++#define STRIDE 34
+ #define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
+-shared uint a_tile[TILE*36], b_tile[TILE*36];
++shared uint a_tile[TILE*STRIDE], b_tile[TILE*STRIDE];
+ #include "qwen4_matrix_half.glsl"
++struct Input {
++#ifdef COMPACT_BACKBONE
++    QuantBlock quant;
++#else
++    float ws;
++    uint weights[8];
++#endif
++    float xs;
++    uint x[8];
++};
++void fetch(uint wi,uint q,out Input v) {
++#ifdef COMPACT_BACKBONE
++    load_quant_block(p.a,(format&255)-32,wi,v.quant);
++#else
++    uint tile=p.a+(wi/32)*272,wl=wi%32;
++    v.ws=unpackHalf2x16(private_words[tile+256+wl/2])[wl%2];
++    [[unroll]] for(uint j=0;j<8;j++) v.weights[j]=private_words[tile+wl+32*j];
++#endif
++    v.xs=uintBitsToFloat(w[q]);
++    [[unroll]] for(uint j=0;j<8;j++) v.x[j]=w[q+1+j];
++}
+ void main() {
+     uint tid=gl_LocalInvocationIndex,lane=gl_SubgroupInvocationID,wave=gl_SubgroupID;
+     uint linear=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
+@@ -35,54 +59,58 @@ void main() {
+     uint blocks=p.cols/32;
+     MAT(float,gl_MatrixUseAccumulator) acc[8];
+     [[unroll]] for(uint i=0;i<8;i++) acc[i]=MAT(float,gl_MatrixUseAccumulator)(0.0);
+-    for(uint k=0;k<blocks;k+=2) {
+-        uint r=tid/2,kb=k+tid%2;
++    uint r=tid/2;
+ #ifdef FUSE_HC
+-        uint wr=(r/32)*2048+channel+r%32;
++    uint wr=(r/32)*2048+channel+r%32;
+ #else
+-        uint wr=row+r;
++    uint wr=row+r;
+ #endif
+ #ifdef COMPACT_BACKBONE
+-        uint fmt=(format&255)-32;
+-        bool asymmetric=fmt==G_Q4 || fmt==G_Q5;
+-        QuantBlock quant;
+-        load_quant_block(p.a,fmt,wr*blocks+kb,quant);
++    uint fmt=(format&255)-32;
++    bool asymmetric=fmt==G_Q4 || fmt==G_Q5;
++#endif
++    Input next;
++    fetch(wr*blocks+tid%2,p.qx+((token+r)*blocks+tid%2)*10,next);
++    for(uint k=0;k<blocks;k+=2) {
++        uint kb=k+tid%2;
++#ifdef COMPACT_BACKBONE
++        QuantBlock quant=next.quant;
+ #else
+-        uint wi=wr*blocks+kb,tile=p.a+(wi/32)*272,wl=wi%32;
+-        float ws=unpackHalf2x16(private_words[tile+256+wl/2])[wl%2];
++        float ws=next.ws;
+ #endif
+-        uint q=p.qx+((token+r)*blocks+kb)*10;
+-        float xs=uintBitsToFloat(w[q]);
++        float xs=next.xs;
+         [[unroll]] for(uint j=0;j<8;j++) {
+ #ifdef COMPACT_BACKBONE
+             float ws=asymmetric ? quant.factors.x : fmt==G_Q6 ? quant.factors[j/4] : quant.d;
+             uvec2 b=scaled_bytes(quant.codes[j],!asymmetric,ws,asymmetric ? quant.factors.y : 0.0);
+ #else
+-            uvec2 b=scaled_bytes(private_words[tile+wl+32*j],true,ws,0);
++            uvec2 b=scaled_bytes(next.weights[j],true,ws,0);
+ #endif
+-            uint at=r*36+(tid%2)*16+j*2;
+-            uvec2 a=scaled_bytes(w[q+1+j],true,xs,0);
++            uint at=r*STRIDE+(tid%2)*16+j*2;
++            uvec2 a=scaled_bytes(next.x[j],true,xs,0);
+             a_tile[at]=a.x; a_tile[at+1]=a.y;
+             b_tile[at]=b.x; b_tile[at+1]=b.y;
+         }
+         barrier();
++        // The next blocks and inputs travel while this step multiplies.
++        if(k+2<blocks) fetch(wr*blocks+kb+2,p.qx+((token+r)*blocks+kb+2)*10,next);
+         [[unroll]] for(uint k16=0;k16<4;k16++) {
+ #ifdef FUSE_HC
+             MAT(float16_t,gl_MatrixUseA) a[2];
+             [[unroll]] for(uint i=0;i<2;i++)
+-                coopMatLoad(a[i],a_tile,((wave/2)*32+i*16)*36+k16*8,36,gl_CooperativeMatrixLayoutRowMajor);
++                coopMatLoad(a[i],a_tile,((wave/2)*32+i*16)*STRIDE+k16*8,STRIDE,gl_CooperativeMatrixLayoutRowMajor);
+             [[unroll]] for(uint stream=0;stream<4;stream++) {
+                 MAT(float16_t,gl_MatrixUseB) b;
+-                coopMatLoad(b,b_tile,(stream*32+(wave%2)*16)*36+k16*8,36,gl_CooperativeMatrixLayoutColumnMajor);
++                coopMatLoad(b,b_tile,(stream*32+(wave%2)*16)*STRIDE+k16*8,STRIDE,gl_CooperativeMatrixLayoutColumnMajor);
+                 [[unroll]] for(uint i=0;i<2;i++) acc[stream*2+i]=coopMatMulAdd(a[i],b,acc[stream*2+i]);
+             }
+ #else
+             MAT(float16_t,gl_MatrixUseB) b[2];
+             [[unroll]] for(uint j=0;j<2;j++)
+-                coopMatLoad(b[j],b_tile,((wave/2)*32+j*16)*36+k16*8,36,gl_CooperativeMatrixLayoutColumnMajor);
++                coopMatLoad(b[j],b_tile,((wave/2)*32+j*16)*STRIDE+k16*8,STRIDE,gl_CooperativeMatrixLayoutColumnMajor);
+             [[unroll]] for(uint i=0;i<TOKEN_PANELS;i++) {
+                 MAT(float16_t,gl_MatrixUseA) a;
+-                coopMatLoad(a,a_tile,((wave%2)*(TOKEN_PANELS*16)+i*16)*36+k16*8,36,gl_CooperativeMatrixLayoutRowMajor);
++                coopMatLoad(a,a_tile,((wave%2)*(TOKEN_PANELS*16)+i*16)*STRIDE+k16*8,STRIDE,gl_CooperativeMatrixLayoutRowMajor);
+                 [[unroll]] for(uint j=0;j<2;j++) acc[i*2+j]=coopMatMulAdd(a,b[j],acc[i*2+j]);
+             }
+ #endif
+diff --git a/shaders/qwen4_routed_wmma.comp b/shaders/qwen4_routed_wmma.comp
+index c9d34de..91d959f 100644
+--- a/shaders/qwen4_routed_wmma.comp
++++ b/shaders/qwen4_routed_wmma.comp
+@@ -14,8 +14,11 @@ layout(constant_id=0) const uint first_format=44;
+ layout(constant_id=1) const uint second_format=44;
+ layout(push_constant) uniform Params {uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,ids,first_stride,second_stride,slot_input,used,order;} p;
+ #include "tile_dot.glsl"
++// Rows of 32 words plus 2: eight-byte aligned, and neighbouring rows start in
++// different banks. 36 and 40 were slower, odd strides halved the speed.
++#define STRIDE 34
+ #define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
+-shared uint activations[64*36], gate[64*36], up[64*36];
++shared uint activations[64*STRIDE], gate[64*STRIDE], up[64*STRIDE];
+ shared uint jobs[64];
+ 
+ #include "qwen4_matrix_half.glsl"
+@@ -45,36 +48,45 @@ void main() {
+     uint panels=(n+15)/16;
+     MAT(float,gl_MatrixUseAccumulator) acc[4],aux[4];
+     [[unroll]] for(uint i=0;i<4;i++) {acc[i]=MAT(float,gl_MatrixUseAccumulator)(0.0);aux[i]=MAT(float,gl_MatrixUseAccumulator)(0.0);}
++    // The next blocks and inputs travel while the previous ones multiply.
++    QuantBlock a,b;
++    uint block0=(row0+r)*blocks+tid%2,q0=p.qx+(token*blocks+tid%2)*10,x8[8];
++    load_quant_block(first,fmt,block0,a);
++    if(second_format!=0) load_quant_block(second,uf,block0,b);
++    float sx=uintBitsToFloat(w[q0]);
++    [[unroll]] for(uint j=0;j<8;j++) x8[j]=w[q0+1+j];
+     for(uint k=0;k<blocks;k+=2) {
+         uint kb=k+tid%2,block=(row0+r)*blocks+kb,q=p.qx+(token*blocks+kb)*10;
+-        QuantBlock a,b;
+-        load_quant_block(first,fmt,block,a);
+-        if(second_format!=0) load_quant_block(second,uf,block,b);
+-        float sx=uintBitsToFloat(w[q]);
+         [[unroll]] for(uint j=0;j<8;j++) {
+-            uint at=r*36+(tid%2)*16+j*2;
++            uint at=r*STRIDE+(tid%2)*16+j*2;
+             uvec2 v=weight_pair(a,fmt,j);
+             gate[at]=v.x; gate[at+1]=v.y;
+             if(second_format!=0) {
+                 v=weight_pair(b,uf,j);
+                 up[at]=v.x; up[at+1]=v.y;
+             }
+-            v=scaled_bytes(w[q+1+j],true,sx,0);
++            v=scaled_bytes(x8[j],true,sx,0);
+             activations[at]=v.x; activations[at+1]=v.y;
+         }
+         barrier();
++        if(k+2<blocks) {
++            load_quant_block(first,fmt,block+2,a);
++            if(second_format!=0) load_quant_block(second,uf,block+2,b);
++            sx=uintBitsToFloat(w[q+20]);
++            [[unroll]] for(uint j=0;j<8;j++) x8[j]=w[q+21+j];
++        }
+         [[unroll]] for(uint k16=0;k16<4;k16++) {
+-            MAT(float16_t,gl_MatrixUseB) b[2],u[2];
++            MAT(float16_t,gl_MatrixUseB) g[2],u[2];
+             [[unroll]] for(uint j=0;j<2;j++) {
+-                uint off=((wave%2)*32+j*16)*36+k16*8;
+-                coopMatLoad(b[j],gate,off,36,gl_CooperativeMatrixLayoutColumnMajor);
+-                if(second_format!=0) coopMatLoad(u[j],up,off,36,gl_CooperativeMatrixLayoutColumnMajor);
++                uint off=((wave%2)*32+j*16)*STRIDE+k16*8;
++                coopMatLoad(g[j],gate,off,STRIDE,gl_CooperativeMatrixLayoutColumnMajor);
++                if(second_format!=0) coopMatLoad(u[j],up,off,STRIDE,gl_CooperativeMatrixLayoutColumnMajor);
+             }
+             [[unroll]] for(uint i=0;i<2;i++) if(wave/2*2+i<panels) {
+                 MAT(float16_t,gl_MatrixUseA) x;
+-                coopMatLoad(x,activations,(wave/2*32+i*16)*36+k16*8,36,gl_CooperativeMatrixLayoutRowMajor);
++                coopMatLoad(x,activations,(wave/2*32+i*16)*STRIDE+k16*8,STRIDE,gl_CooperativeMatrixLayoutRowMajor);
+                 [[unroll]] for(uint j=0;j<2;j++) {
+-                    acc[i*2+j]=coopMatMulAdd(x,b[j],acc[i*2+j]);
++                    acc[i*2+j]=coopMatMulAdd(x,g[j],acc[i*2+j]);
+                     if(second_format!=0) aux[i*2+j]=coopMatMulAdd(x,u[j],aux[i*2+j]);
+                 }
+             }
