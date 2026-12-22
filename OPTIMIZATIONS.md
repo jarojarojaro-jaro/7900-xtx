@@ -1,6 +1,6 @@
 # Everything that made these models faster
 
-One list for Qwen4 35B and Muse Glimmer 1.5 30B on one stock RX 7900 XTX. How the current setups compare with the previous ones is in the [README](README.md).
+One list for Qwen4 35B and Muse Glimmer 1.5 30B on one stock RX 7900 XTX. How the current setups compare with the previous ones is [at the end](#against-the-previous-setups).
 
 Each row was measured on its own, before and after that one change. The rows do not add up: they speed up different things, and some belong to an engine we have since replaced.
 
@@ -33,3 +33,25 @@ Each row was measured on its own, before and after that one change. The rows do 
 | Chat history kept in RAM | A side question or an edit no longer discards the original | **54 → 1.9 s** | first word back in a 97K-token chat | [live-fork.patch](muse-glimmer-1.5-30b/citri/live-fork.patch) |
 
 The engines are not written from scratch: each folder names the project it builds on and its license.
+
+## Against the previous setups
+
+![Decode on code against our previous setups: Qwen4 35B +29%, Muse Glimmer 1.5 30B +66%](assets/speed.png)
+
+| Average tok/s, before → now | Code | English prose | Reading a 30K prompt | Window |
+|---|---:|---:|---:|---:|
+| [Qwen4 35B](qwen4-35b-a3b-sc117/citri/) | 300 → **386** (+29%) | 215 → **234** (+9%) | 4,215 → **3,984** (−5%) | 450K |
+| [Muse Glimmer 1.5 30B](muse-glimmer-1.5-30b/) | 114 → **190** (+66%) | 63 → **93** (+48%) | 758 → **1,106** (+46%) | 500K |
+
+22 December 2026, stock card, one user, T=0. **Before** is what we showed last for each model: the [Vulkan + MTP setup](qwen4-35b-a3b-sc117/README.md) for Qwen4, first posted on 12 December, and our [HIP setup](muse-glimmer-1.5-30b/README.md#hip-with-q8_0-kv) for Glimmer from 19 and 20 December. Both were measured again today on the same tasks as the new setups, so these averages differ from the headline numbers we posted back then (254 tok/s for Qwen4, 135 on Python for Glimmer).
+
+Code is seven tasks (Python, Rust, Java, JSON and a file edit), prose is three. Qwen4 answers without thinking, up to 400 tokens; Glimmer with low reasoning, up to 800, reasoning included. Answers differ between setups. Raw results: [Qwen4](qwen4-35b-a3b-sc117/citri/results/), [Glimmer](muse-glimmer-1.5-30b/citri/speed.jsonl).
+
+| Long context and waiting, before → now | Qwen4 35B | Muse Glimmer 1.5 30B |
+|---|---:|---:|
+| Decode with a long history, code and English | 227 → **255** tok/s at 440K | 61 → **94** tok/s at 119K |
+| Reading a long prompt | 3,934 → 3,962 tok/s at 440K | 631 → **914** tok/s at 119K |
+| First token, new 30K prompt | **7.3** → 8.2 s | 40.0 → **27.5** s |
+| First token, next question on the same text | 1.37 → **0.55** s at 440K | **0.34** → 0.58 s at 30K |
+
+One run per length. The 440K reading rates come from each engine's own timer, everything else from the same client. For Qwen4 the 30K row is 32.8K tokens, 2K of them cached in the old setup.
