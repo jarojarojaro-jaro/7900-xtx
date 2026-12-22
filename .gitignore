@@ -3,3 +3,10 @@ qwen4-35b-a3b-sc117/bench/results/*.jsonl
 muse-glimmer-1.5-30b/citri/build/
 muse-glimmer-1.5-30b/llama.cpp/
 muse-glimmer-1.5-30b/weights/
+qwen3.8-27b/llama.cpp/
+qwen3.8-27b/weights/
+inkling-2-mini/maya/
+inkling-2-mini/weights/
+inkling-2-mini/venv/
+inkling-2-mini/maya.json
+inkling-2-mini/maya-engine.log
