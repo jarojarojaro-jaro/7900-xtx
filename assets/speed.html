@@ -5,44 +5,42 @@
 @font-face{font-family:Sans;src:url(fonts/mona-sans-latin.woff2);font-weight:200 900;font-stretch:75% 125%}
 @font-face{font-family:Mono;src:url(fonts/martian-mono-latin.woff2);font-weight:100 800;font-stretch:75% 112.5%}
 *{box-sizing:border-box;margin:0}
-body{width:1600px;height:900px;overflow:hidden;background:#050506;color:#edeae3;font-family:Sans,'Noto Sans',sans-serif;padding:52px 60px 40px;display:flex;flex-direction:column;
- background-image:radial-gradient(900px 420px at 50% -140px,rgba(255,122,26,.16),transparent 70%)}
+body{width:1600px;height:900px;overflow:hidden;background:#050506;color:#edeae3;font-family:Sans,'Noto Sans',sans-serif;padding:48px 60px 38px;display:flex;flex-direction:column}
 header{display:flex;justify-content:space-between;align-items:flex-end}
-h1{font-size:62px;line-height:1.02;font-weight:800;font-stretch:116%;letter-spacing:-.025em}
-.key{display:flex;gap:26px;font:500 17px Mono;color:#bdb9b1;padding-bottom:9px}
-.key i{display:inline-block;width:30px;height:12px;border-radius:6px;margin-right:10px}
-main{flex:1;display:grid;grid-template-columns:1fr 1fr;gap:28px;margin:32px 0 26px}
-section{background:#0e0e11;border:1px solid #26262c;border-radius:24px;padding:28px 34px 26px;display:flex;flex-direction:column}
-h2{font-size:37px;font-weight:760;font-stretch:108%;letter-spacing:-.015em}
-.sub{font-size:20px;color:#9a968f;margin-top:5px}
-.rows{flex:1;display:flex;flex-direction:column;justify-content:space-between;margin-top:24px}
-.top{display:flex;justify-content:space-between;align-items:baseline}
-.name{font-size:26px;font-weight:700}.name small{font-size:18.5px;font-weight:450;color:#9a968f;margin-left:12px}
-.gain{font:700 29px Mono;font-stretch:88%;letter-spacing:-.04em;color:#ffc15a}
-.gain.down{color:#8e8a83}
-.bar{display:flex;align-items:center;margin-top:8px}
-.bar b{height:16px;border-radius:8px;background:#5b636e;flex:none}
-.bar span{font:500 18px Mono;color:#a3abb5;margin-left:14px;white-space:nowrap}
-.bar.now b{height:32px;border-radius:10px;background:linear-gradient(90deg,#e2401c,#ff7a1a 45%,#ffc15a)}
-.bar.now span{font-weight:700;font-size:33px;font-stretch:90%;letter-spacing:-.04em;color:#edeae3}
-.bar.now em{font:500 16px Mono;color:#9a968f;letter-spacing:0;margin-left:8px}
+h1{font-size:66px;line-height:1;font-weight:820;font-stretch:118%;letter-spacing:-.03em;white-space:nowrap}
+.tag{font-size:21px;color:#9a968f;text-align:right;line-height:1.35}
+main{flex:1;display:grid;grid-template-columns:1fr 1fr;gap:26px;margin:30px 0 24px}
+section{position:relative;overflow:hidden;background:#0d0d10;border:1px solid #29292f;border-radius:28px;padding:30px 36px 32px;display:flex;flex-direction:column}
+section::before{content:"";position:absolute;left:-120px;top:20px;width:760px;height:430px;background:radial-gradient(closest-side,rgba(255,110,26,.20),transparent)}
+section>*{position:relative}
+.head{display:flex;justify-content:space-between;align-items:baseline}
+h2{font-size:36px;font-weight:760;font-stretch:108%;letter-spacing:-.015em}.ctx{font-size:20px;color:#9a968f}
+.hero{display:flex;justify-content:space-between;align-items:flex-end;margin-top:20px}
+.big{font-size:218px;line-height:.86;font-weight:860;font-stretch:112%;letter-spacing:-.03em;margin-left:-8px;padding-right:18px;
+ background:linear-gradient(100deg,#ff5a1f,#ff8a24 45%,#ffd27a);-webkit-background-clip:text;color:transparent}
+.unit{font-size:27px;font-weight:650;margin-top:22px}.unit small{font-size:21px;font-weight:450;color:#9a968f;margin-left:10px}
+.up{text-align:right}.gain{font:750 54px Mono;font-stretch:85%;letter-spacing:-.05em;margin-right:-2px;color:#ffc15a}.was{font-size:22px;color:#a3abb5;margin-top:4px}
+.track{height:14px;border-radius:7px;margin-top:22px;background:linear-gradient(90deg,#e2401c,#ff7a1a 50%,#ffc15a);position:relative}
+.track i{position:absolute;left:0;top:0;height:14px;border-radius:7px 0 0 7px;background:#59616c}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:0;margin-top:auto;border-top:1px solid #29292f;padding-top:24px}
+.two>div+div{border-left:1px solid #29292f;padding-left:32px}
+.lab{font-size:21px;color:#bdb9b1}.num{font-size:74px;line-height:1.05;font-weight:800;font-stretch:108%;letter-spacing:-.04em}
+.note{font-size:20px;color:#a3abb5}.note b{color:#ffc15a;font-weight:700;margin-left:8px}
 footer{display:flex;justify-content:space-between;font-size:18.5px;color:#9a968f}footer b{color:#edeae3;font-weight:650}
 </style>
-<header><h1>Two big models.<br>One RX 7900 XTX.</h1><div class="key"><span><i style="background:#5b636e"></i>before</span><span><i style="background:linear-gradient(90deg,#e2401c,#ff7a1a,#ffc15a)"></i>now</span></div></header>
+<header><h1>Two big models. One RX 7900 XTX.</h1><div class="tag">24 GB gaming card.<br>No cloud. No overclock.</div></header>
 <main></main>
-<footer><span><b>Same models, same stock 24 GB card.</b> Average tokens per second, one user, 22 Dec 2026.</span><span>Built on Citri by <b>@kazuho</b>, tuned by <b>enigmalabz</b></span></footer>
+<footer><span>Average tokens per second, one user, 22 Dec 2026. <b>Full results and setup in the repo.</b></span><span>Built on Citri by <b>@kazuho</b>, tuned by <b>enigmalabz</b></span></footer>
 <script>
+// [before, now]; a note instead of a gain where nothing improved (Qwen4 prefill: 4,215 before, see README)
 const DATA=[
- {model:'Qwen4 35B',sub:'450K context, under 20 GB of VRAM',rows:[
-  ['Code','file edits +62%, JSON +49%',299.9,386.3],
-  ['Prose','a bit quicker at everyday text',215.3,234.4],
-  ['Prefill','still around 4,000',4215,3984]]},
- {model:'Muse Glimmer 1.5 30B',sub:'500K context, fits in 24 GB of VRAM',rows:[
-  ['Code','now guesses up to 15 tokens ahead',114.2,189.6],
-  ['Prose','new engine made for this card',63.1,93.4],
-  ['Prefill','no longer scans empty context',758.2,1105.9]]}];
-const f=n=>Math.round(n).toLocaleString('en-US'), W=455;
-document.querySelector('main').innerHTML=DATA.map(m=>`<section><h2>${m.model}</h2><div class="sub">${m.sub}</div><div class="rows">${m.rows.map(([n,d,a,b])=>
- `<div><div class="top"><div class="name">${n}<small>${d}</small></div><div class="gain${b<a?' down':''}">${b<a?'−':'+'}${Math.abs(Math.round((b/a-1)*100))}%</div></div>
- <div class="bar"><b style="width:${W*a/Math.max(a,b)}px"></b><span>${f(a)}</span></div><div class="bar now"><b style="width:${W*b/Math.max(a,b)}px"></b><span>${f(b)}<em>tok/s</em></span></div></div>`).join('')}</div></section>`).join('');
+ {model:'Qwen4 35B',ctx:'450K context',code:[299.9,386.3],prose:[215.3,234.4],prefill:[4215,3984],prefillNote:'about the same as before'},
+ {model:'Muse Glimmer 1.5 30B',ctx:'500K context',code:[114.2,189.6],prose:[63.1,93.4],prefill:[758.2,1105.9]}];
+const f=n=>Math.round(n).toLocaleString('en-US'), g=([a,b])=>`+${Math.round((b/a-1)*100)}%`;
+const tile=(l,v,n)=>`<div><div class="lab">${l}</div><div class="num">${f(v[1])}</div><div class="note">${n||`was ${f(v[0])} <b>${g(v)}</b>`}</div></div>`;
+document.querySelector('main').innerHTML=DATA.map(m=>`<section><div class="head"><h2>${m.model}</h2><span class="ctx">${m.ctx}</span></div>
+<div class="hero"><div><div class="big">${f(m.code[1])}</div></div><div class="up"><div class="gain">${g(m.code)}</div><div class="was">was ${f(m.code[0])}</div></div></div>
+<div class="unit">tok/s on code<small>seven coding tasks, average</small></div>
+<div class="track"><i style="width:${100*m.code[0]/m.code[1]}%"></i></div>
+<div class="two">${tile('Prose, tok/s',m.prose)}${tile('Prefill, tok/s',m.prefill,m.prefillNote)}</div></section>`).join('');
 </script></html>
