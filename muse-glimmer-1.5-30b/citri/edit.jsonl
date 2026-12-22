@@ -1,4 +1,0 @@
-{"finish":"stop","prompt":96367,"output":35,"cache":0,"seconds":117.262,"pp":826.85,"decode":120.8,"checkpoint_mib":1024}
-{"finish":"stop","prompt":96367,"output":39,"cache":0,"seconds":117.023,"pp":828.96,"decode":137.88,"checkpoint_mib":1024}
-{"finish":"stop","prompt":96367,"output":35,"cache":0,"seconds":117.727,"pp":823.5,"decode":120.23,"checkpoint_mib":4096}
-{"finish":"stop","prompt":96367,"output":39,"cache":57344,"seconds":53.068,"pp":742.84,"decode":137.9,"checkpoint_mib":4096}

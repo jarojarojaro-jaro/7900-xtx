@@ -1,3 +1,0 @@
-{"label":"code","effort":"low","limit":8192,"total":3799,"finish":"stop","prompt_tokens":174,"reasoning_chars":796,"visible":3621,"first_s":2.434,"wall":20.849,"visible_tps":196.59,"effective_tps":173.68,"md5":"d0c986ef4df514a1f8aedd4c0e4fb182"}
-{"label":"en","effort":"low","limit":8192,"total":952,"finish":"stop","prompt_tokens":175,"reasoning_chars":741,"visible":766,"first_s":2.311,"wall":13.587,"visible_tps":68.02,"effective_tps":56.38,"md5":"2afd50401d15a8e596b41e49f8ef30f8"}
-{"label":"tech","effort":"low","limit":8192,"total":1654,"finish":"stop","prompt_tokens":175,"reasoning_chars":535,"visible":1532,"first_s":1.85,"wall":15.578,"visible_tps":111.53,"effective_tps":98.34,"md5":"844f1de3f0fe036d8e3cd1ef23b590a8"}

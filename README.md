@@ -2,6 +2,13 @@
 
 One stock **RX 7900 XTX · 24 GB · Linux**. Pick a model below. Each folder includes its own build, weight downloads, launcher and measurements. Run one at a time.
 
+| Average tok/s | Code | English prose | Reading a 30K prompt | Window |
+|---|---:|---:|---:|---:|
+| [Qwen4 35B](qwen4-35b-a3b-sc117/citri/) | **386** | **234** | **3,983** | 450K |
+| [Muse Glimmer 1.5 30B](muse-glimmer-1.5-30b/) | **190** | **93** | **1,106** | 500K |
+
+Same tasks for both, T=0, 22 December 2026. Qwen4 answers without thinking, up to 400 tokens; Glimmer with low reasoning, up to 800. Details in each folder.
+
 ## [Qwen4 35B-A3B · SC117](qwen4-35b-a3b-sc117/)
 
 Vulkan / RADV · GSQ-RCO IQ3_XXS · 450,560-token window with Q8_0 KV in under 20 GiB of VRAM. Two engines, same weights:
@@ -13,11 +20,10 @@ Vulkan / RADV · GSQ-RCO IQ3_XXS · 450,560-token window with Q8_0 KV in under 2
 
 ## [Muse Glimmer 1.5 30B](muse-glimmer-1.5-30b/)
 
-**Custom inference infrastructure by enigmalabz**, built on [Kazuho Oku’s Citri](https://github.com/kazuho/citri-museglimmer15-rx7900xtx). Our patches and serving configuration fit batch 512 and a 500,000-token window on one 24 GB card with Unsloth UD-Q4_K_XL and DFlash2.
+Vulkan / RADV · Unsloth UD-Q4_K_XL · DFlash2 drafting · 500,000-token window. A **custom inference setup by enigmalabz**, built on Kazuho Oku's Citri.
+Our HIP setup → now: **code 114 → 190, English prose 63 → 93, reading prompts 758 → 1,106 tok/s**.
 
-**HIP → our Citri setup: 88.71 → 118.50 visible tok/s (+33.6%)** including prefill and reasoning across three short English tasks. Same GGUFs, different KV and outputs. [What we changed](muse-glimmer-1.5-30b/README.md#our-custom-inference-infrastructure)
-
-[Build and run Glimmer](muse-glimmer-1.5-30b/) · [English results](muse-glimmer-1.5-30b/README.md#english-chat-results) · [Raw comparison](muse-glimmer-1.5-30b/citri/launchers.jsonl)
+[Build and run Glimmer](muse-glimmer-1.5-30b/) · [What we changed](muse-glimmer-1.5-30b/README.md#what-we-changed) · [Raw results](muse-glimmer-1.5-30b/citri/speed.jsonl)
 
 ## [Qwen3.8 27B](qwen3.8-27b/)
 

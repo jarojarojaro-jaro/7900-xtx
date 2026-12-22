@@ -1,27 +1,36 @@
 # Muse Glimmer 1.5 30B on a single Radeon RX 7900 XTX
 
-**Custom inference infrastructure by enigmalabz, built on Citri / Vulkan.** Three complete English answers took 65.93 s on our previous HIP setup and **49.95 s** on our Citri setup, including prefill and reasoning. That's **88.71 → 118.50 visible tok/s (+33.6%)**. This compares two complete stacks on short prompts, not our patches against stock Citri.
+| Average tok/s | Our HIP setup | Now |
+|---|---:|---:|
+| **Code** | 114 | **190** |
+| **English prose** | 63 | **93** |
+| **Reading a 30K-token prompt** | 758 | **1,106** |
+| Reading a 119K-token prompt | 631 | **914** |
 
-One user, text only, stock gfx1100, Ubuntu 24.04.5. Both engines use the same [Unsloth UD-Q4_K_XL and DFlash2 Q4_K_M files](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/tree/2f2d818a542e31d00203291df69713c8fbbf11bf) and a 500,000-token window. **The KV formats and answers differ.** If you require Q8_0 KV, keep [HIP](#hip-with-q8_0-kv).
+500,000-token window, one stock 24 GB card, DFlash2 drafting. 22 December 2026, T=0, low reasoning, one user. Code is seven tasks (Python, Rust, Java, JSON and a file edit), prose is three. Up to 800 tokens per answer, reasoning included, server-side rates weighted by tokens. One run per engine. [Raw results](citri/speed.jsonl)
 
-## Our custom inference infrastructure
+**Custom inference setup by enigmalabz, built on [Citri](https://github.com/kazuho/citri-museglimmer15-rx7900xtx) by Kazuho Oku**, who wrote the Vulkan engine and its DFlash2 decoding (MIT). Both setups use the same [Unsloth UD-Q4_K_XL and DFlash2 Q4_K_M files](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/tree/2f2d818a542e31d00203291df69713c8fbbf11bf). **The KV formats differ**: Citri keeps 16-bit KV in 39 sliding layers and 4-bit KV in 13 full-attention layers, so the answers differ too. If you require Q8_0 KV, keep [HIP](#hip-with-q8_0-kv).
 
-Kazuho Oku wrote the [Citri Vulkan engine](https://github.com/kazuho/citri-museglimmer15-rx7900xtx/tree/f7a581b753d9cb679cadb94314a5ae425e43608d) and [API core](https://github.com/kazuho/citri/tree/5169e4b08) (MIT). We use Citri's DFlash2 implementation and mixed KV layout: 16-bit KV in 39 sliding layers and asymmetric 4-bit KV in 13 full-attention layers.
+## What we changed
 
-Here is what we changed for the RX 7900 XTX:
+* **Reading prompts, +21% at 30K and +16% at 119K** over our Citri build from 20 December. Attention used to be split across the whole 500K window, even the empty part. Now the splits follow the prompt. The prompt batch also grew from 512 to 1,024 tokens.
+* **Longer drafts.** The drafter forecasts 15 tokens, but the engine used 7. It now verifies up to 15 when the text accepts them, and picks the length from what recent text accepted. Over three seeds at T=0.7: **code 173 → 187 (+8%)**, of which JSON 211 → 253 and file edits 229 → 299. Python, Rust, Java and prose stayed about the same. The rule sees only tokens already drawn, so sampling keeps the target model's distribution, and [a statistical test](citri/block_window_test.rb) checks it.
+* **Faster follow-ups.** A new question about the same 30K-token text starts in **0.6 s instead of 7 s**, and a short chat in 0.37 s instead of 0.55 s. Short remainders no longer run a whole padded batch.
+* **Going back to a long chat.** Editing an earlier message or asking a side question used to throw away the end of the conversation. Now it stays in system RAM. On a 96K-token chat, first text after going back came in **1.8 s** after an edit and 2.0 s after a side question, against 100.6 s for reading it again. All answers were right. [Measurements](citri/branch.jsonl)
+* **Serving.** [Our API adapter](citri/server.rb) adds `/tokenize`, `/apply-template`, engine details in `/props` and required or named tool calls.
 
-* **Memory and prefill.** [Our allocation patch](citri/lean.patch) skips unused gate/up buffers and statistics on fused SwiGLU paths. At batch 256, peak VRAM fell from **23,116 to 22,462 MiB**. That freed enough space for batch 512 with the 500K window. On [RFC 9002](https://www.rfc-editor.org/rfc/rfc9002.txt) plus a summary request (21,097 input tokens), prefill rose from **808.15 to 931.43 tok/s (+15.3%)**. We ran 256 → 512 → 256 with the patch, averaging the two controls. All three output hashes matched. [Measurements](citri/prefill.jsonl)
-* **Weight compatibility.** [Our GGUF patch](citri/unsloth.patch) supplies missing RoPE defaults and checks that every Q4_K block has uniform scale and minimum factors before packing. It does not rewrite the downloads. Arbitrary Q4_K files may not work.
-* **Conversation reuse.** We raised Citri's checkpoint budget from 1 to 4 GiB of **system RAM**. After editing a 96,367-token prompt, the server reused **57,344 tokens instead of zero**. The follow-up took **117.02 → 53.07 s**. This saves repeated work rather than making the GPU read faster. [Measurements](citri/edit.jsonl)
-* **Going back to a long chat.** Editing an earlier message or asking a side question used to throw away the tail of the original conversation. [Our patch](citri/live-fork.patch) keeps it in system RAM. On a 97K-token chat, first text after returning came in **54.3 → 1.9 s** after an edit and **102.3 → 2.6 s** after a side question. All six answers matched. The edit itself took 0.7 s longer, and the server used about 1.2 GB more RAM. One run per version, 22 Dec 2026. [Measurements](citri/branch.jsonl)
-* **Serving and measurement.** [Our API adapter](citri/server.rb) adds `/tokenize`, `/apply-template`, engine details in `/props` and handling for required and named tool calls. The [build](citri/build.sh) pins source archives and checksums. The [benchmark](bench.py) separates visible decode from time spent on the full request.
+The engine changes are in [`speed.patch`](citri/speed.patch), the cache changes in [`live-fork.patch`](citri/live-fork.patch).
+
+## Near the end of the window
+
+One cold prompt of **407,136 tokens**, C++ sources with a service code hidden in the middle: read in 721 s (**564 tok/s** on average), and the code came back right. Follow-ups on the same text started in 3.1 s and wrote **61 tok/s** in code and English. Peak VRAM **23,888 MiB**. One run. A single retrieval test is not a general quality guarantee.
 
 ## Build and launch
 
 Tested with Mesa RADV 26.2.8 and Ruby 3.2. Use a recent RADV driver, Vulkan 1.3, Ruby 3.2+ and access to `/dev/dri/render*`. Allow 17.57 GB for the two weights plus sources and build files. Keep the GPU free. No system gem installation, second GPU or cloud API.
 
 ```bash
-sudo apt install git cmake build-essential curl python3 util-linux patch ruby ruby-dev rake libvulkan-dev mesa-vulkan-drivers vulkan-tools glslc spirv-tools
+sudo apt install git cmake build-essential curl python3 util-linux patch xz-utils ruby ruby-dev rake libvulkan-dev mesa-vulkan-drivers vulkan-tools glslc spirv-tools
 vulkaninfo --summary
 git clone https://github.com/jarojarojaro-jaro/7900-xtx.git
 cd 7900-xtx/muse-glimmer-1.5-30b
@@ -29,6 +38,8 @@ bash build.sh
 bash download.sh
 bash run.sh
 ```
+
+The shaders need `glslc` from shaderc 2025.2 or later. Ubuntu 24.04 has an older one, so `build.sh` then downloads the Vulkan SDK (367 MB) and takes only the compiler from it. If the card also drives a display and memory runs out, start with `CITRI_PREFILL_BATCH=512 bash run.sh`: it needs about 0.5 GiB less.
 
 Upgrading? Stop the server, `git pull --ff-only`, `bash build.sh`, then `bash run.sh`. Reuse `weights/`. `bash download.sh` verifies existing files and resumes partial transfers. Set `JOBS` to change build parallelism (default 2). `CPUS=0-3 PORT=8081 bash run.sh` overrides CPU affinity and port. Use the same `PORT` for `bench.py`. Both servers listen on loopback only.
 
@@ -59,23 +70,25 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: applicatio
 python3 bench.py
 ```
 
-OpenAI-compatible base URL `http://127.0.0.1:8080/v1`, model `muse-glimmer-1.5-30b`. Set **500000** in the client too. Reserve output space inside that budget. `bench.py` checks `/props` before timing. On Citri, check `engine`, `draft`, `kv` and `prefill_batch` there. The first generation loads the GPU graph. Changing between greedy and sampling can rebuild it, costing about 10 s here. If a reply is empty, check the finish reason: reasoning can consume the output budget. Use `chat_template_kwargs.reasoning_effort=low`, not just `enable_thinking=false`.
+OpenAI-compatible base URL `http://127.0.0.1:8080/v1`, model `muse-glimmer-1.5-30b`. Set **500000** in the client too. Reserve output space inside that budget. `bench.py` checks `/props` before timing. On Citri, check `engine`, `draft`, `kv` and `prefill_batch` there. The first generation loads the GPU graph. Changing between greedy and sampling can rebuild it, costing about 15 s here. If a reply is empty, check the finish reason: reasoning can consume the output budget. Use `chat_template_kwargs.reasoning_effort=low`, not just `enable_thinking=false`.
 
-## English chat results
+## The three-task `bench.py`
 
-20 Dec 2026. [Launcher comparison](citri/launchers.jsonl) with the same `bench.py`, warmed servers, one run per setup, seed 1, greedy, low reasoning, DFlash2. All six responses stopped naturally before the 8,192-token cap. The rate below times visible text **after** the first visible chunk. Wall time starts at the request. The headline divides total visible tokens (5,849 vs 5,919) by total time, so Python contributes most of the result. A separate [HIP `updated/english`](long-context.jsonl) vs [Citri](citri/results.jsonl) run gave 88.77 → 118.35 tok/s.
+It times only visible text and counts reasoning as waiting. Same script and settings on all three setups: T=0, seed 1, low reasoning, answers run to their natural end.
 
-| Task | Visible tok/s, HIP → Citri | First visible text, s | Wall time, s |
+| | HIP | Citri, 20 Dec | Now |
 |---|---:|---:|---:|
-| Python LRU + tests | 134.92 → 196.46 | 2.25 → 2.43 | 29.29 → 20.86 |
-| Lighthouse story | 50.84 → 68.11 | 2.01 → 2.31 | 14.65 → 13.58 |
-| B-tree explanation | 77.99 → 111.11 | 2.06 → 1.74 | 21.99 → 15.51 |
+| Python LRU + tests, visible tok/s | 134.9 | 196.5 | **211.5** |
+| Lighthouse story | 50.8 | **68.1** | 65.3 |
+| B-tree explanation | 78.0 | **111.1** | 107.6 |
+| First visible text, s | 2.3 / 2.0 / 2.1 | 2.4 / 2.3 / 1.7 | **1.5 / 1.3 / 0.6** |
+| All three, visible tokens per second of waiting | 88.7 | 118.5 | **134.4** |
 
-Citri finished sooner on all three, but first visible text was later on two. The outputs are not bit-identical. This is not a quality comparison or a minimum speed guarantee. Development builds used the same Vulkan shaders as this recipe but a native extension linked to our existing llama.cpp libraries for vocabulary and GGUF handling. The public build uses Citri's pinned static dependency instead.
+[HIP and 20 December](citri/launchers.jsonl), [now](citri/bench.jsonl). One run per setup, and the answers differ, so a few percent either way is noise.
 
-## Citri at 499,712 input tokens
+## What we verified
 
-[Eight consecutive prefill segments](citri/window.jsonl), one continuous token history with state handed off in RAM, not eight independent prompts. We inserted three unique audit references at offsets 12,453, 241,007 and 482,133 among repeated source excerpts. **3/3 returned in order** in one greedy response. Peak VRAM **23,336 MiB**. The final 4,096 tokens after 495,616 cached took 14.22 s (**288.03 fresh tok/s**). This is in-engine timing excluding restoration, not HTTP time to first visible text. The question differs from the HIP test below. A single retrieval test is not a general quality guarantee.
+`build.sh` runs from scratch on Ubuntu 24.04, and the statistical test passes there. The numbers above come from the same patched sources on our card, with a native extension built from the same C code. Tool calls, streaming and switching temperature were checked over the API.
 
 ## What the HIP patches do
 

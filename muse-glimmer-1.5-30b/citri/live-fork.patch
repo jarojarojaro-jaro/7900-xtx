@@ -1,6 +1,16 @@
+diff -r a/lib/citri/prompt_cache.rb b/lib/citri/prompt_cache.rb
 --- a/lib/citri/prompt_cache.rb
 +++ b/lib/citri/prompt_cache.rb
-@@ -249,7 +249,10 @@
+@@ -137,7 +137,7 @@
+       # Split only at an existing 512-token batch boundary, or
+       # reuse a matching checkpoint left by an earlier suffix edit.
+       @question_edge = nil
+-      if reuse && boundary >= 16_384
++      if reuse && boundary >= 2_048
+         edge = ((boundary - 128) / 512) * 512
+         previous = [@checkpoint_start, ((boundary - 1) / SPACING) * SPACING].max
+         @question_edge = edge if edge >= previous && (edge - previous) % 512 == 0
+@@ -260,7 +260,10 @@
        if best
          @parked.delete_if { |entry| entry.equal?(best) }
          resume(best,position)
@@ -12,7 +22,7 @@
          park
        end
        if !best && key != @key
-@@ -288,8 +291,18 @@
+@@ -299,8 +302,18 @@
        entry.checkpoints.each_value { |slot,_| @spill.release(slot.first) }
      end
  

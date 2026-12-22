@@ -4,7 +4,7 @@ cd "$(dirname "$0")"
 weights=$PWD/weights
 case ${ENGINE:-citri} in
   citri)
-    export PORT=${PORT:-8080} CITRI_FUSED_ONLY=1 OMP_THREAD_LIMIT=2 OMP_NUM_THREADS=2
+    export PORT=${PORT:-8080} OMP_THREAD_LIMIT=4 OMP_NUM_THREADS=4
     cd citri
     exec taskset -c "${CPUS:-2-5}" ruby --disable-gems -Ibuild/engine/lib -Ibuild/core -Ibuild/deps/lib server.rb \
       "$weights/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf" "$weights/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf" ;;

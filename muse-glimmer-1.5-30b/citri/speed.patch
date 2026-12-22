@@ -1,0 +1,722 @@
+diff --git a/bin/citri-engine b/bin/citri-engine
+index 6422cc5..190b975 100755
+--- a/bin/citri-engine
++++ b/bin/citri-engine
+@@ -38,8 +38,8 @@ parser = OptionParser.new do |opts|
+   opts.separator ''
+   opts.separator 'Stdin generation options'
+   opts.on('--prefill-batch N', Integer, 'Prompt batch width (default automatic)') { |v| generation_options[:prefill_batch] = v }
+-  opts.on('--dflash2-confidence P', Float, 'Draft confidence cutoff (default 0.35)') { |v| generation_options[:dflash2_confidence] = v }
+-  opts.on('--dflash2-width N', Integer, 'Draft block width including anchor: 2, 4 or 8 (default 8)') { |v| generation_options[:dflash2_width] = v }
++  opts.on('--dflash2-confidence P', Float, 'Draft confidence cutoff below width 16 (default 0.35)') { |v| generation_options[:dflash2_confidence] = v }
++  opts.on('--dflash2-width N', Integer, 'Draft block width including anchor: 2 to 8, or 16 for as many as pay (default 16)') { |v| generation_options[:dflash2_width] = v }
+   opts.on('--raw-prompt', 'Complete stdin verbatim (default off, preformatted chat prompts are preserved)') { generation_options[:raw_prompt] = true }
+ end
+ begin
+diff --git a/ext/citri/engine/museglimmer15/rx7900xtx/shaders.mk b/ext/citri/engine/museglimmer15/rx7900xtx/shaders.mk
+index 21faa62..5669896 100644
+--- a/ext/citri/engine/museglimmer15/rx7900xtx/shaders.mk
++++ b/ext/citri/engine/museglimmer15/rx7900xtx/shaders.mk
+@@ -18,7 +18,7 @@ build/iq-tables.bin: build/iq-tables
+ SHADERS = decode_muse decode_muse_prompt dflash2_top16 muse_attention muse_attention_prompt muse_features \
+     muse_expand_codes muse_matrix_f16 muse_matrix_f16_swiglu muse_matrix_int8 muse_matrix_swiglu muse_norm_scalar muse_prompt_attention muse_prompt_attention4 muse_prompt_attention4_short \
+     muse_prompt_attention_full muse_prompt_attention_full_short muse_prompt_attention_short muse_selector muse_verify_f16 muse_verify_int8 \
+-    muse_verify_rows2 muse_verify_rows4 muse_verify_rows8 muse_verify_rows_swiglu2 muse_verify_rows_swiglu4 muse_verify_rows_swiglu8 \
++    muse_verify_rows2 muse_verify_rows4 muse_verify_rows8 muse_verify_rows16 muse_verify_rows_swiglu2 muse_verify_rows_swiglu4 muse_verify_rows_swiglu8 muse_verify_rows_swiglu16 \
+     muse_verify_swiglu prepare prepare_prompt prompt_attention qwen4_backbone_wmma qwen4_verify_partial \
+     tile_matvec tile_prompt
+ all: $(addprefix build/,$(addsuffix .spv,$(SHADERS)))
+@@ -104,6 +104,12 @@ build/muse_verify_rows_swiglu4.spv: shaders/muse_verify_rows.comp shaders/compac
+ build/muse_verify_rows_swiglu8.spv: shaders/muse_verify_rows.comp shaders/compact_dot.glsl shaders/private_words.glsl shaders/tile_dot.glsl | build
+ 	glslc --target-env=vulkan1.3 -DSWIGLU -DTOKENS=8 -O $< -o $@
+ 
++build/muse_verify_rows16.spv: shaders/muse_verify_rows.comp shaders/compact_dot.glsl shaders/private_words.glsl shaders/tile_dot.glsl | build
++	glslc --target-env=vulkan1.3 -DTOKENS=16 -O $< -o $@
++
++build/muse_verify_rows_swiglu16.spv: shaders/muse_verify_rows.comp shaders/compact_dot.glsl shaders/private_words.glsl shaders/tile_dot.glsl | build
++	glslc --target-env=vulkan1.3 -DSWIGLU -DTOKENS=16 -O $< -o $@
++
+ build/muse_verify_swiglu.spv: shaders/muse_verify_int8.comp shaders/private_words.glsl | build
+ 	glslc --target-env=vulkan1.3 -DSWIGLU -O $< -o $@
+ 
+diff --git a/lib/citri/engine/museglimmer15/rx7900xtx/dflash2.rb b/lib/citri/engine/museglimmer15/rx7900xtx/dflash2.rb
+index dbf2c38..74ca0e6 100644
+--- a/lib/citri/engine/museglimmer15/rx7900xtx/dflash2.rb
++++ b/lib/citri/engine/museglimmer15/rx7900xtx/dflash2.rb
+@@ -60,8 +60,125 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+       def cost(n) = @cost[n] || @unit*RELATIVE_COST.fetch(n)
+     end
+ 
++    # How many proposals a round drafts and verifies, up to the whole block.
++    # Verifying one to eight rows costs nearly the same and ten to sixteen a
++    # step more, so long drafts pay only on text that accepts them. Drafting
++    # greedily, the count may depend on the whole path. When sampling, the
++    # decision to draw another proposal may depend only on the tokens drawn
++    # before it, or the retained draws would no longer follow q.
++    class BlockWindow
++      SHORT, LONG = 7, 15
++      COUNTS = [*0..7, 9, 11, 13, 15].freeze
++      # Milliseconds of a round on the RX 7900 XTX with a short forecast; a
++      # long one takes FORECAST more. All are learned online.
++      ROUND = {0=>27.0, 1=>27.6, 2=>27.9, 3=>28.1, 4=>29.6, 5=>29.8, 6=>29.9, 7=>30.0, 9=>36.6, 11=>36.9, 13=>36.9, 15=>37.0}.freeze
++      FORECAST = 0.9
++      LONG_AFTER = 2.0 # recent accepted proposals per round that make a long forecast pay
++      AHEAD = 0.8      # confidence assumed for proposals not reached yet
++      SHARPEN = 0.85   # draft temperature relative to the target's
++      attr_reader :size
++
++      def initialize(greedy)
++        @greedy = greedy
++        @hits, @seen = Array.new(8, 0.0), Array.new(8, 0.0)
++        @cost = {}
++        @unit = 1e-3
++        @recent = 0.0
++      end
++
++      def greedy? = @greedy
++
++      def start
++        @size = @recent >= LONG_AFTER ? LONG : SHORT
++        @survival = @expected = 1.0
++        @confidences = []
++        @until = 0
++      end
++
++      # Whether to draw one more proposal, whose distribution has confidence p.
++      def draw?(p)
++        at = @confidences.size
++        if at == @until
++          return false unless at < @size && worth_more?(at, p)
++          @until = COUNTS.find { |n| n > at }
++        end
++        @survival *= keep(p)
++        @expected += @survival
++        @confidences << p
++        true
++      end
++
++      # The count for a path drawn to the end.
++      def choose(confidences)
++        survival = expected = 1.0
++        best, count = 1.0 / cost(0), 0
++        confidences.each_with_index do |p, i|
++          survival *= keep(p)
++          expected += survival
++          next unless COUNTS.include?(i+1) && (rate = expected / cost(i+1)) > best
++          best, count = rate, i+1
++        end
++        @confidences = confidences.first(count)
++        count
++      end
++
++      def observe(accepted, seconds)
++        n = @confidences.size
++        @cost[[@size, n]] = 0.8*cost(n) + 0.2*seconds
++        @unit = 0.9*@unit + 0.1*seconds/seed(n)
++        @recent = 0.6*@recent + 0.4*accepted
++        @hits.map! { |v| v*0.97 }
++        @seen.map! { |v| v*0.97 }
++        # After the first rejection, later rows have a different history.
++        @confidences.first(accepted+1).each_with_index do |p, i|
++          @seen[bucket(p)] += 1
++          @hits[bucket(p)] += 1 if i < accepted
++        end
++      end
++
++      private
++
++      def worth_more?(at, p)
++        survival, expected, best = @survival, @expected, 0.0
++        at.upto(@size-1) do |i|
++          survival *= i == at ? keep(p) : AHEAD
++          expected += survival
++          best = [best, expected / cost(i+1)].max if COUNTS.include?(i+1)
++        end
++        best > @expected / cost(at)
++      end
++
++      # Confidence overstates acceptance; correct it by what this text accepted.
++      def keep(p) = (@hits[bucket(p)] + 6*p**1.4) / (@seen[bucket(p)] + 6)
++      def bucket(p) = [(p*8).to_i, 7].min
++      def seed(n) = ROUND.fetch(n) + (@size == LONG ? FORECAST : 0)
++      def cost(n) = @cost[[@size, n]] || @unit*seed(n)
++    end
++
++    def self.propose_block(handle, pos, anchor, window, sampling, rng)
++      window.start
++      raw = handle.lattice(pos, anchor, window.size)
++      predecessor = 0
++      proposals, confidences = [], []
++      window.size.times do |i|
++        ids = raw.byteslice(i*1088, 64).unpack('e16').map(&:to_i)
++        logits = raw.byteslice(i*1088+64*(1+predecessor), 64).unpack('e16')
++        confidence = Sampling.distribution(ids, logits, 1.0).values.max
++        break unless window.greedy? || window.draw?(confidence)
++        confidences << confidence
++        # Any q keeps the target distribution. A sharper one inside the
++        # target's nucleus overlaps it more, so more proposals survive.
++        q = Sampling.nucleus(ids, logits, sampling.temperature*BlockWindow::SHARPEN, sampling.top_p)
++        id = Sampling.draw(q, rng)
++        predecessor = ids.index(id)
++        proposals << [id, q]
++        sampling = sampling.after_token(id)
++      end
++      window.greedy? ? proposals.first(window.choose(confidences)) : proposals
++    end
++
+     def self.propose(handle,pos,anchor,width,sampling,rng,min_confidence,adaptive=nil)
+-      raw = handle.lattice(pos,anchor)
++      raw = handle.lattice(pos,anchor,MuseDrafter::SHORT)
+       predecessor = 0
+       proposals = []
+       confidences = [] if adaptive
+diff --git a/lib/citri/engine/museglimmer15/rx7900xtx/graph_prefill.rb b/lib/citri/engine/museglimmer15/rx7900xtx/graph_prefill.rb
+index 3677f75..68fdd67 100644
+--- a/lib/citri/engine/museglimmer15/rx7900xtx/graph_prefill.rb
++++ b/lib/citri/engine/museglimmer15/rx7900xtx/graph_prefill.rb
+@@ -338,7 +338,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+       relocate_extra_schedules(decode)
+     end
+ 
+-    SPLIT_ROWS = 8
++    SPLIT_ROWS = 16
+     # With split temporaries: the words of the batch-wide placement, which
+     # only the prefill schedule reads.
+     public attr_reader :prefill_temporaries
+diff --git a/lib/citri/engine/museglimmer15/rx7900xtx/muse_drafter.rb b/lib/citri/engine/museglimmer15/rx7900xtx/muse_drafter.rb
+index dd2be57..47e34d2 100644
+--- a/lib/citri/engine/museglimmer15/rx7900xtx/muse_drafter.rb
++++ b/lib/citri/engine/museglimmer15/rx7900xtx/muse_drafter.rb
+@@ -20,8 +20,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+     # Each layer's K/V ring holds the window plus the block and an injection.
+     RING_EXTRA = 2*BLOCK
+     LATTICE_WORDS = CANDIDATES + CANDIDATES*CANDIDATES
+-    # Verification takes up to eight rows: the anchor and seven proposals.
+-    PROPOSALS = 7
++    # A forecast covers the whole block (fifteen proposals after the anchor)
++    # or, on text that rarely accepts that many, its first seven.
++    PROPOSALS = BLOCK-1
++    SHORT = 7
+     attr_reader :gather, :inject_position, :anchor, :taps, :mask, :sources
+ 
+     # sources: the word offsets of the five target taps (in tap order) in
+@@ -44,7 +46,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+       super(draft, 0...LAYERS, capacity, batch: BLOCK)
+     end
+ 
+-    def lattice_bytes = PROPOSALS*LATTICE_WORDS*4
++    def lattice_bytes(proposals = PROPOSALS) = proposals*LATTICE_WORDS*4
+     def window = meta('attention.sliding_window')
+ 
+     # The device memory of the target's feature rings (MuseVerifier ring:)
+@@ -55,10 +57,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+     # the last): fc, the encoder norm and each layer's K/V, without the
+     # block's forecast.
+     INJECT_MODE = 2
++    # The forecast of SHORT proposals.
++    SHORT_MODE = 3
+ 
+     private
+ 
+-    # Prompt schedules: the full one, and the injection's ops alone.
++    # Prompt schedules: the full one, the injection's ops alone, and the one
++    # whose lattice stops after SHORT proposals.
+     def build_prompt_schedule
+       super
+       main = [@prompt_base, @prompt_params, @prompt_dispatches]
+@@ -66,6 +71,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+       super
+       @inject_schedule = [@prompt_base, @prompt_params, @prompt_dispatches]
+       @inject_only = false
++      @short = true
++      super
++      @short_schedule = [@prompt_base, @prompt_params, @prompt_dispatches]
++      @short = false
+       @prompt_base, @prompt_params, @prompt_dispatches = main
+     end
+ 
+@@ -74,15 +83,34 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+     def prompt_operations
+       ops = super
+       ops.each { |kernel, _, args| args[0] = prompt_kernel(*args[0]) if kernel == :direct && args[0].is_a?(Array) }
++      return ops.map { |op| shorten(op) } if @short
+       return ops unless @inject_only
+       last = ops.index { |op| op.equal?(@inject_last) } or raise 'injection ops were rewritten'
+       ops.first(last+1)
+     end
+ 
++    # The lattice's dispatches for SHORT proposals. Rows keep their places.
++    def shorten(op)
++      kernel, groups, args = op
++      return op unless kernel == :direct
++      id, params, x, rows = args
++      case @prompt_kernels.key(id)&.first
++      when 'muse_verify_rows16'
++        format = @prompt_kernels.key(id)[1]
++        params = params.unpack('L16')
++        params[12] = SHORT+1
++        [kernel, groups, [prompt_kernel('muse_verify_rows8', format), params.pack('L16'), x, rows]]
++      when 'dflash2_top16', 'muse_selector' then [kernel, groups, [id, params, x, SHORT]]
++      else op
++      end
++    end
++
+     def relocate_extra_schedules(resolve)
+       super
+-      @inject_schedule[1] = @inject_schedule[1].unpack('L*').map(&resolve).pack('L*')
+-      @inject_schedule.last.each { |op| op[1] = op[1].unpack('L*').map(&resolve).pack('L*') }
++      [@inject_schedule, @short_schedule].each do |schedule|
++        schedule[1] = schedule[1].unpack('L*').map(&resolve).pack('L*')
++        schedule.last.each { |op| op[1] = op[1].unpack('L*').map(&resolve).pack('L*') }
++      end
+     end
+ 
+     def record_extra_schedules(ctx, previous, readback)
+@@ -90,6 +118,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+       Compute.check(Compute.begin_extra(ctx, INJECT_MODE-2))
+       record_prompt_rows(ctx, previous, @batch, @inject_schedule.last)
+       Compute.check(Compute.finish(ctx))
++      Compute.check(Compute.begin_extra(ctx, SHORT_MODE-2))
++      record_prompt_rows(ctx, previous, @batch, @short_schedule.last)
++      Compute.output(ctx, @output*4, lattice_bytes(SHORT))
++      Compute.check(Compute.finish(ctx))
+     end
+ 
+     def meta(key) = @model.metadata.fetch("dflash.#{key}")
+@@ -132,8 +164,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+         rows.close
+       end
+       arena[(@input+@emb)*4, mask.bytesize*(BLOCK-1)] = mask*(BLOCK-1)
+-      base, params, = @inject_schedule
+-      arena[base*4, params.bytesize] = params
++      [@inject_schedule, @short_schedule].each { |base, params, _| arena[base*4, params.bytesize] = params }
+       offset, t, = @head
+       File.open(@target.path, 'rb') { |io| Weights.load(io, t, arena+offset*4, false, tile_words: weight_layout(t)) }
+       File.open(@model.path, 'rb') do |io|
+@@ -228,9 +259,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+       @dispatches << [:direct, nil, [[kernel, formats], params.pack('L*').ljust(64, "\0"), groups, rows]]
+     end
+ 
+-    # Top-16 candidates of the proposal rows that verification can take
+-    # (block rows 1 to 7) and their transition scores. The output head
+-    # projects block rows 1 to 8 in one pass.
++    # Top-16 candidates of the proposal rows (block rows 1 to 15) and their
++    # transition scores.
+     def lattice(x)
+       @layer = nil
+       y = input_norm(x, nil, 'output_norm').last
+@@ -238,11 +268,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+       gate = matrix('selector_hidden', norm(x, 'output_norm', @emb))
+       offset, t, = weight('output.weight')
+       cols, = t.dims
+-      logits = reserve(8*@vocab)
+-      # muse_verify_rows8 reads the 756 MB head once for the eight rows, as
+-      # verification does.
+-      params = [0, @quantized.fetch(y)+10*cols/32, logits, cols, offset, 0, 0, 0, @table_offset, @vocab, 0, 0, 8]
+-      direct_variant('muse_verify_rows8', [projection_format(t), 0], params, @vocab/8, 1)
++      logits = reserve(PROPOSALS*@vocab)
++      # One pass reads the 756 MB head for all rows, as in verification.
++      params = [0, @quantized.fetch(y)+10*cols/32, logits, cols, offset, 0, 0, 0, @table_offset, @vocab, 0, 0, PROPOSALS]
++      direct_variant('muse_verify_rows16', [projection_format(t), 0], params, @vocab/8, 1)
+       @predecessor, @successor = Array.new(2) { reserve(@vocab*RANK/2) }
+       rows = PROPOSALS
+       lists = Array.new(2) { reserve(rows*((@vocab+255)/256)*CANDIDATES*2) }
+diff --git a/lib/citri/engine/museglimmer15/rx7900xtx/muse_generation.rb b/lib/citri/engine/museglimmer15/rx7900xtx/muse_generation.rb
+index 41ec8de..c15b690 100644
+--- a/lib/citri/engine/museglimmer15/rx7900xtx/muse_generation.rb
++++ b/lib/citri/engine/museglimmer15/rx7900xtx/muse_generation.rb
+@@ -21,7 +21,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+       end
+       if draft
+         muse_speculative(model, vocab, ids, limit, draft, sampling: sampling, capacity: capacity, gpu_index: gpu_index,
+-                         seed: seed, prefill_batch: prefill_batch, width: dflash2_width || 8,
++                         seed: seed, prefill_batch: prefill_batch, width: dflash2_width || 16,
+                          confidence: dflash2_confidence || 0.35, start: start, &emit)
+       else
+         muse_generate(model, vocab, ids, limit, sampling: sampling, capacity: capacity, gpu_index: gpu_index, seed: seed,
+diff --git a/lib/citri/engine/museglimmer15/rx7900xtx/muse_glimmer.rb b/lib/citri/engine/museglimmer15/rx7900xtx/muse_glimmer.rb
+index 65a18a2..319bf65 100644
+--- a/lib/citri/engine/museglimmer15/rx7900xtx/muse_glimmer.rb
++++ b/lib/citri/engine/museglimmer15/rx7900xtx/muse_glimmer.rb
+@@ -19,8 +19,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+     LAYERS_PER_GROUP = 4
+     # Sliding-window caches hold this many positions beyond the window, so
+     # that rows written ahead (verification, prompt batches) overwrite none of
+-    # the positions an earlier row still sees.
+-    RING_SLACK = 512
++    # the positions an earlier row still sees. It is also the prompt batch: a
++    # multiple of 128 (512 takes 0.5 GiB less VRAM and reads prompts slower).
++    RING_SLACK = Integer(ENV.fetch('CITRI_PREFILL_BATCH', '1024'))
+ 
+     # Prompt attention tiles cover this many positions.
+     PROMPT_TILE = 2048
+@@ -77,7 +78,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+     # Prompt projections of one input (Q/K/V/gate, FFN gate and up) run
+     # without barriers between them, so that the small K and V products
+     # share the GPU with the others.
+-    PROMPT_PROJECTIONS = %w[muse_matrix_int8 muse_matrix_swiglu muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 qwen4_backbone_wmma tile_prompt qwen4_verify_partial muse_verify_rows2 muse_verify_rows4 muse_verify_rows8].freeze
++    PROMPT_PROJECTIONS = %w[muse_matrix_int8 muse_matrix_swiglu muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 qwen4_backbone_wmma tile_prompt qwen4_verify_partial muse_verify_rows2 muse_verify_rows4 muse_verify_rows8 muse_verify_rows16].freeze
+     def build_prompt_schedule
+       # Each schedule (the prompt batch, verification widths) fuses its own.
+       @fused_stats = {}
+@@ -152,7 +153,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+     def decode_shader = 'decode_muse'
+     def attention_shader = 'muse_attention'
+     def tile_formats = TILES
+-    WAVE32 = (%w[tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_swiglu muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full muse_prompt_attention_short muse_prompt_attention4_short muse_prompt_attention_full_short] + [2, 4, 8].flat_map { |t| ["muse_verify_rows#{t}", "muse_verify_rows_swiglu#{t}"] }).freeze
++    WAVE32 = (%w[tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_swiglu muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full muse_prompt_attention_short muse_prompt_attention4_short muse_prompt_attention_full_short] + [2, 4, 8, 16].flat_map { |t| ["muse_verify_rows#{t}", "muse_verify_rows_swiglu#{t}"] }).freeze
+     def variant_loader(shader) = WAVE32.include?(shader) ? :add_wave32_variant : super
+     # Matrix prompt attention stages each K/V chunk for this many query heads.
+     def prompt_attention_waves = 8
+@@ -179,13 +180,16 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+     # its quantization.
+     SWIGLU_KERNELS = { 'muse_matrix_int8' => 'muse_matrix_swiglu', 'muse_matrix_f16' => 'muse_matrix_f16_swiglu' }.freeze
+ 
++    # The token counts muse_verify_rows is built for. Past eight, weights with
++    # shared scales run faster on muse_verify_int8's matrix products.
++    def row_widths = [2, 4, 8]
++
+     # A projection's path in prompt schedules: :verify_f16, :verify
+     # (schedule_verify_projection), :partial, :tile (the generic tiles), or
+     # the matrix shader of 128-token panels. prepare_prompt_workspace reserves
+     # the buffers of the path that schedule_projection takes.
+     def projection_route(first, second, args)
+       rows = args[9]
+-      q4 = TILES.fetch('Q4_K').first
+       # The drafter's BF16 tensors, expanded to FP16 at load.
+       if @batch.between?(2, 16) && first == 1 && second.zero? && (args[3] % 64).zero? && (rows % 16).zero? &&
+          args[6].zero? && args[7].zero? && ENV['CITRI_MUSE_VERIFY_TILE'] != '1'
+@@ -194,10 +198,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+       # muse_verify_rows reads every compact format (gate and up sharing
+       # one); the int8 verification kernels need Q4_K with one scale per
+       # super-block.
+-      shared = first == q4 && shared_scales?(args[4]) && (second.zero? || shared_scales?(args[5]))
++      shared = shared_pair?(first, second, args)
+       if @batch.between?(2, 16) && first >= 32 && [0, first].include?(second) && (args[3] % 256).zero? &&
+          (rows % 32).zero? && args[7].zero? && ENV['CITRI_MUSE_VERIFY_TILE'] != '1' &&
+-         (shared || @batch <= 8 && ENV['CITRI_MUSE_VERIFY_ROWS'] != '0')
++         (shared || @batch <= row_widths.last && ENV['CITRI_MUSE_VERIFY_ROWS'] != '0')
+         return :verify
+       end
+       # Verification widths under eight read each weight once for all rows.
+@@ -309,7 +313,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+       # the vector units, which bind at 16 rows (the drafter's block), where
+       # muse_verify_int8's matrix products are faster. CITRI_MUSE_VERIFY_ROWS=0
+       # selects muse_verify_int8 throughout.
+-      rows_kernel = @batch <= 8 && ENV['CITRI_MUSE_VERIFY_ROWS'] != '0' && "muse_verify_rows#{'_swiglu' unless second.zero?}#{[2, 4, 8].find { |t| t >= @batch }}"
++      rows_kernel = (@batch <= 8 || !shared_pair?(first, second, args)) && ENV['CITRI_MUSE_VERIFY_ROWS'] != '0' && "muse_verify_rows#{'_swiglu' unless second.zero?}#{row_widths.find { |t| t >= @batch }}"
+       if second.zero?
+         params[10] = @peak_of.fetch(args[1], 0)
+         if rows_kernel
+@@ -371,17 +375,18 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+     end
+ 
+     # Matrix prompt attention covers a sliding-window ring in one split and
+-    # a full cache in splits of FULL_SPLIT slots. Batches of up to 16 rows
++    # the written part of a full cache in FULL_SPLITS equal splits, so that
++    # the cost follows the prompt and not the capacity. Batches of up to 16 rows
+     # (verification, the drafter's block) split the cache about 16 ways, so
+     # that enough workgroups share the work; shorter ones pad to 16 rows.
+-    FULL_SPLIT = 8192
++    FULL_SPLITS = 16
+     SHORT_SPLITS = 32
+     def matrix_prompt_attention? = (@batch % 16).zero? || @batch < 16
+     def prompt_split(args)
+       positions = args[10].zero? ? @capacity : args[10]
+       return ((positions + SHORT_SPLITS - 1) / SHORT_SPLITS + 31) / 32 * 32 if @batch <= 16
+       return args[10] unless args[10].zero?
+-      matrix_prompt_attention? ? FULL_SPLIT : PROMPT_TILE
++      matrix_prompt_attention? ? ((@capacity + FULL_SPLITS - 1) / FULL_SPLITS + 31) / 32 * 32 : PROMPT_TILE
+     end
+     def prompt_tiles(args) = ((args[10].zero? ? @capacity : args[10]) + prompt_split(args) - 1) / prompt_split(args)
+     def prompt_partial_stride(args) = args[6] * args[7] * prompt_tiles(args) * (args[5] + 2)
+@@ -401,7 +406,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+         @expanded ||= reserve(@batch * [meta('feed_forward_length'), @emb].max / 2)
+       end
+       @gate_up_rows = {}
+-      @swiglu_stats = {}
++      # The widest schedule comes first, and narrower ones reuse its buffers.
++      @swiglu_stats ||= {}
+       @verify_peaks = {}
+       # Attention partials outlive this schedule's preparation: schedules
+       # with the same stride and slot count (the verification widths, all
+@@ -413,7 +419,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+         if kernel == 1
+           stride = prompt_partial_stride(args)
+           slots = prompt_partial_slots(stride)
+-          @prompt_partials[[stride, slots]] ||= begin
++          # A narrower prompt schedule borrows a wider one's buffer.
++          @prompt_partials[[stride, slots]] ||= @prompt_partials.find { |(s, n), _| s == stride && n > slots && slots > 16 }&.last || begin
+             buffer = reserve(stride * slots)
+             @strides[buffer] = stride
+             @partial_slots[buffer] = slots
+@@ -451,8 +458,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+         kernel = prompt_kernel(@batch <= 16 ? "#{kernel}_short" : kernel, [0, 0])
+         collect = merge.dup
+         collect[1], collect[6], collect[7] = partial, tiles, split
+-        if @batch <= 16
+-          # Short batches size their splits from the batch's last position.
++        if @batch <= 16 || ring.zero?
++          # These size their splits from the batch's last position.
+           split = 0
+           collect[7], collect[11], collect[12], collect[13] = 1, 1, pos+@batch-1, ring
+         end
+@@ -495,6 +502,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+       SHARED_SCALES.fetch([path, t.name]) { SHARED_SCALES[[path, t.name]] = Weights.shared_q4k_scales?(path, t) }
+     end
+ 
++    def shared_pair?(first, second, args)
++      first == TILES.fetch('Q4_K').first && shared_scales?(args[4]) && (second.zero? || shared_scales?(args[5]))
++    end
++
+     def weight_tensor(offset) = @weights.each_value.find { |o, _| o == offset }&.[](1)
+     def weight_source(_offset) = @model.path
+ 
+diff --git a/lib/citri/engine/museglimmer15/rx7900xtx/muse_prompt_cache.rb b/lib/citri/engine/museglimmer15/rx7900xtx/muse_prompt_cache.rb
+index 495b9fe..ad5d29b 100644
+--- a/lib/citri/engine/museglimmer15/rx7900xtx/muse_prompt_cache.rb
++++ b/lib/citri/engine/museglimmer15/rx7900xtx/muse_prompt_cache.rb
+@@ -9,7 +9,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+   # core's; a checkpoint holds the sliding-window rings of the target and the
+   # drafter's K/V rings.
+   class MusePromptCache < Citri::PromptCache
+-    WIDTH = 8
++    WIDTH = 16
+     CONFIDENCE = 0.35
+ 
+     # The graphs of a capacity, but for the output head (which depends on
+diff --git a/lib/citri/engine/museglimmer15/rx7900xtx/muse_speculative.rb b/lib/citri/engine/museglimmer15/rx7900xtx/muse_speculative.rb
+index 6b4988f..ef5c9ef 100644
+--- a/lib/citri/engine/museglimmer15/rx7900xtx/muse_speculative.rb
++++ b/lib/citri/engine/museglimmer15/rx7900xtx/muse_speculative.rb
+@@ -84,12 +84,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+     # proposal row.
+     attr_reader :seconds
+ 
+-    def lattice(pos, anchor)
++    def lattice(pos, anchor, proposals = MuseDrafter::PROPOSALS)
+       @seconds ||= Hash.new(0.0)
+-      forecast(@pending, pos, anchor)
++      forecast(@pending, pos, anchor, proposals > MuseDrafter::SHORT ? 1 : MuseDrafter::SHORT_MODE)
+       @pending = nil
+       t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+-      result = @arena[@graph.output*4, @graph.lattice_bytes]
++      result = @arena[@graph.output*4, @graph.lattice_bytes(proposals)]
+       @seconds[:read] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
+       result
+     end
+@@ -108,21 +108,22 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+       @arena[@graph.gather*4, 8] = [count, first].pack('L<2')
+       @arena[@graph.inject_position*4, 4*MuseDrafter::BLOCK] = injected.pack('L<*')
+       @arena[@graph.position*4, 4*MuseDrafter::BLOCK] = (pos...pos+MuseDrafter::BLOCK).to_a.pack('L<*')
+-      if mode == 1
++      if mode != MuseDrafter::INJECT_MODE
+         @embedding.gather([anchor]) { |bytes| @arena.pointer(@graph.input*4, bytes) }
+         @arena[@graph.anchor*4, 4] = [anchor].pack('L<')
+       end
+       t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+       Compute.check(Compute.run_chain([@ctx], 1, mode))
+-      key = mode == 1 ? :run : :inject
++      key = mode == MuseDrafter::INJECT_MODE ? :inject : :run
+       @seconds[key] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
+-      @seconds[mode == 1 ? :runs : :injections] += 1
++      @seconds[mode == MuseDrafter::INJECT_MODE ? :injections : :runs] += 1
+     end
+   end
+ 
+   # The DFlash2 rounds after the first sampled token (the anchor): the
+   # drafter forecasts a block after each anchor, and the target verifies
+-  # the anchor and up to width-1 proposals in one pass. Yields each emitted
++  # the anchor and up to width-1 proposals in one pass (at width 16, as many
++  # as DFlash2::BlockWindow finds worthwhile). Yields each emitted
+   # token, at most limit, and stops at an end-of-generation token. The
+   # anchor's deferred injection must be pending in the drafter.
+   module MuseDFlash
+@@ -136,12 +137,17 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+         emitted += 1
+         emitted < limit
+       end
++      window = DFlash2::BlockWindow.new(sampling.greedy_throughout?) if width == MuseDrafter::BLOCK
+       live = emit.call(anchor)
+       while live
++        started = clock.call
+         sampling = sampling.after_token(anchor)
+         pos = v.position
+         t = clock.call
+-        proposals = pos+width <= capacity ? DFlash2.propose(d, pos, anchor, width, sampling, draft_rng, confidence) : []
++        proposals = if pos+width > capacity then []
++                    elsif window then DFlash2.propose_block(d, pos, anchor, window, sampling, draft_rng)
++                    else DFlash2.propose(d, pos, anchor, width, sampling, draft_rng, confidence)
++                    end
+         elapsed[:draft] += clock.call-t
+         t = clock.call
+         rows = v.verify([anchor]+proposals.map(&:first))
+@@ -163,6 +169,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+         proposals.first(good).each { |id, _| live = emit.call(id); break unless live }
+         anchor = next_id
+         live = emit.call(anchor) if live
++        window&.observe(good, clock.call-started) if pos+width <= capacity
+       end
+       [rounds, emitted, proposed, accepted, elapsed]
+     end
+@@ -172,8 +179,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+     # DFlash2 decode: the drafter forecasts a block after each anchor, and the
+     # target verifies the anchor and up to width-1 proposals in one pass.
+     def muse_speculative(model, vocab, ids, limit, draft_path, sampling:, capacity:, gpu_index: nil, seed: 42,
+-                         prefill_batch: nil, width: 8, confidence: 0.35, start: clock)
+-      raise ArgumentError, 'Muse Glimmer DFlash2 widths are 2 to 8' unless width.between?(2, 8)
++                         prefill_batch: nil, width: 16, confidence: 0.35, start: clock)
++      raise ArgumentError, 'Muse Glimmer DFlash2 widths are 2 to 8 and 16' unless width.between?(2, 8) || width == 16
+       available = capacity - ids.size
+       raise ArgumentError, "prompt has #{ids.size} tokens but the context holds #{capacity}" if available.negative?
+       return if available.zero?
+diff --git a/lib/citri/engine/museglimmer15/rx7900xtx/muse_verifier.rb b/lib/citri/engine/museglimmer15/rx7900xtx/muse_verifier.rb
+index c50547a..d4311a6 100644
+--- a/lib/citri/engine/museglimmer15/rx7900xtx/muse_verifier.rb
++++ b/lib/citri/engine/museglimmer15/rx7900xtx/muse_verifier.rb
+@@ -3,16 +3,22 @@ require_relative 'muse_glimmer'
+ 
+ class Citri::Engine::MuseGlimmer15::RX7900XTX
+   # Muse Glimmer target groups for DFlash2. Besides prompt batches, each group
+-  # records verification widths 2 to 8 as extra modes, numbered as Qwen4's
++  # records verification widths 2 to 16 as extra modes, numbered as Qwen4's
+   # (and as CITRI_PROFILE_VERIFY_WIDTH selects them). The
+   # residual stream entering each tapped layer is the drafter's feature.
+   # Rows that fail verification leave K/V beyond the committed position,
+   # which later rows overwrite: the sliding-window rings hold RING_SLACK
+   # positions past the window for that.
+   class MuseVerifierGraph < MuseGlimmer
+-    WIDTH_MODES = {2=>2, 3=>16, 4=>3, 5=>17, 6=>18, 7=>19, 8=>4}.freeze
++    WIDTH_MODES = {2=>2, 3=>16, 4=>3, 5=>17, 6=>18, 7=>19, 8=>4, 10=>5, 12=>6, 14=>7, 16=>8}.freeze
++    # Prompt remainders run on narrower prompt schedules instead of padding a
++    # whole batch: width => mode. With split temporaries (a SharedRegion) the
++    # prefill workspace must stay private to the one prompt schedule.
++    TAIL_MODES = {128=>9, 256=>10, 512=>11}.freeze
+     attr_reader :tap
+ 
++    def tail_modes = @layers_empty || @split_temporaries ? {} : TAIL_MODES.select { |width, _| width < @batch }
++
+     def verification_times(ctx, width) = prompt_times(ctx, *@verify.fetch(width))
+ 
+     def self.groups(model, capacity, taps:, batch:, candidates:, sampling:, split_temporaries: false)
+@@ -32,16 +38,19 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+     # The output head for the sampling settings: candidates top-k pairs and
+     # the penalties.
+     def self.head(model, capacity, candidates:, sampling:)
+-      new(model, [], capacity, batch: 8, logits: true, greedy: false, candidates: candidates, sampling: sampling)
++      new(model, [], capacity, batch: 16, logits: true, greedy: false, candidates: candidates, sampling: sampling)
+     end
+ 
+     def initialize(model, layers, capacity, taps: [], **kwargs)
+       @tap_layers = taps
++      @layers_empty = layers.to_a.empty?
+       super(model, layers, capacity, **kwargs)
+     end
+ 
+     private
+ 
++    def row_widths = [2, 4, 8, 16]
++
+     def layer_input(h, layer)
+       return unless @tap_layers.include?(layer)
+       raise 'multiple feature taps in one group' if @tap
+@@ -65,7 +74,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+       @prefill_span = @last_prompt_span
+       main = [@prompt_base, @prompt_params, @prompt_dispatches]
+       @verify = {}
+-      WIDTH_MODES.each_key do |width|
++      @extra_modes = WIDTH_MODES.merge(tail_modes)
++      @extra_modes.each_key do |width|
+         @batch = width
+         super
+         @verify[width] = [@prompt_base, @prompt_params, @prompt_dispatches]
+@@ -113,7 +123,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+     def record_extra_schedules(ctx, previous, readback)
+       super
+       @verify.each do |width, (_, _, dispatches)|
+-        Compute.check(Compute.begin_extra(ctx, WIDTH_MODES.fetch(width)-2))
++        Compute.check(Compute.begin_extra(ctx, @extra_modes.fetch(width)-2))
+         record_prompt_rows(ctx, previous, width, dispatches)
+         Compute.output(ctx, @output*4, width*@output_size*4) if readback
+         Compute.check(Compute.finish(ctx))
+@@ -167,6 +177,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+       @width = model.metadata.fetch('muse-glimmer.embedding_length')
+       @capacity = capacity
+       @chain = active.map { |_, ctx, _| ctx }
++      @tail_widths = active.first.first.tail_modes.keys.sort
+       @taps = active.filter_map { |g, ctx, _| [ctx, g.tap] if g.tap }
+       raise 'expected five feature taps or none' unless @taps.empty? || @taps.size == 5
+       @ring = ring
+@@ -215,20 +226,22 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+ 
+     # Prompt batches of the full width, the last one padded by repeating
+     # its last position, which writes no K/V. With tails: true, a remainder
+-    # shorter than TAIL_BATCH runs as verification-width rows (8 at a time,
+-    # then the rest) instead of a padded batch. Yields each run's position
++    # runs on narrower schedules (see run_width), and one shorter than
++    # TAIL_BATCH as verification-width rows (16 at a time, then the rest),
++    # instead of a padded batch. Yields each run's position
+     # and token count before the next run replaces its features.
+-    TAIL_BATCH = 64
++    TAIL_BATCH = 80
+     def prefill(ids, tails: false)
+       raise RangeError, 'prompt exceeds context' if @position+ids.size > @capacity
+       offset = 0
+       while offset < ids.size
+         rest = ids.size-offset
+         batched = !tails || rest >= TAIL_BATCH
+-        n = [rest, batched ? @batch : 8].min
++        width = !batched ? row_run(rest) : tails ? run_width(rest) : @batch
++        n = [rest, width].min
+         slice = ids.slice(offset, n)
+         if batched
+-          forward(slice, 1, false, pad: @batch)
++          forward(slice, width == @batch ? 1 : MuseVerifierGraph::TAIL_MODES.fetch(width), false, pad: width)
+         else
+           forward(slice, n == 1 ? 0 : MuseVerifierGraph::WIDTH_MODES.fetch(n), false)
+         end
+@@ -239,6 +252,18 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+       end
+     end
+ 
++    # The prompt schedule for a remainder: the narrowest one that holds it
++    # when it is at least 70% full, else the widest one it fills.
++    def run_width(rest)
++      return @batch if rest >= @batch
++      widths = @tail_widths + [@batch]
++      up = widths.find { |w| w >= rest }
++      down = widths.reverse.find { |w| w <= rest }
++      down.nil? || rest*10 >= up*7 ? up : down
++    end
++
++    def row_run(rest) = [1, *MuseVerifierGraph::WIDTH_MODES.keys].select { |w| w <= rest }.max
++
+     # Before prefilling after the drafter used the shared region: the
+     # groups' prefill parameters and zeroed buffers.
+     def restore_prefill_images
+@@ -277,7 +302,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+ 
+     # Rows describe the distribution after each input (anchor first).
+     def verify(ids)
+-      raise ArgumentError, 'verification widths are 1 to 8' unless ids.size.between?(1, 8)
++      raise ArgumentError, "no verification width #{ids.size}" unless ids.size == 1 || MuseVerifierGraph::WIDTH_MODES.key?(ids.size)
+       @pending = [@position, ids.dup]
+       rows = forward(ids, ids.size == 1 ? 0 : MuseVerifierGraph::WIDTH_MODES.fetch(ids.size), true)
+       @position = @pending.first
+diff --git a/lib/citri/engine/museglimmer15/rx7900xtx/sampling.rb b/lib/citri/engine/museglimmer15/rx7900xtx/sampling.rb
+index 62e7139..e7a9306 100644
+--- a/lib/citri/engine/museglimmer15/rx7900xtx/sampling.rb
++++ b/lib/citri/engine/museglimmer15/rx7900xtx/sampling.rb
+@@ -69,6 +69,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+       probs.transform_values { |v| v/count }
+     end
+ 
++    # Sampling.distribution for candidates in any order.
++    def self.nucleus(ids, logits, temp, top_p)
++      order = logits.each_index.sort_by { |i| -logits[i] }
++      distribution(ids.values_at(*order), logits.values_at(*order), temp, top_p)
++    end
++
+     def target(row)
+       ids, logits = row.unpack('L<e'*(row.bytesize/8)).each_slice(2).to_a.transpose
+       Sampling.distribution(ids,logits,@temperature,@top_p,@min_p)
