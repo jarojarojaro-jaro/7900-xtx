@@ -4,34 +4,43 @@
 <style>
 @font-face{font-family:Sans;src:url(fonts/mona-sans-latin.woff2);font-weight:200 900;font-stretch:75% 125%}
 *{box-sizing:border-box;margin:0}
-body{width:1600px;height:900px;overflow:hidden;background:#050506;color:#edeae3;font-family:Sans,'Noto Sans',sans-serif;padding:40px 60px 28px;display:flex;flex-direction:column}
-header{display:flex;justify-content:space-between;align-items:baseline}
-h1{font-size:50px;font-weight:830;font-stretch:116%;letter-spacing:-.03em}.when{font-size:23px;color:#a09b93}
-main{flex:1;display:grid;grid-template-columns:1fr 1fr;gap:28px;margin:24px 0 18px}
-section{position:relative;overflow:hidden;background:#0b0b0e;border:1px solid #29292f;border-radius:28px;padding:26px 36px 14px;display:flex;flex-direction:column}
-section::before{content:"";position:absolute;left:-200px;top:-120px;width:1000px;height:600px;background:radial-gradient(closest-side,rgba(255,96,20,.32),rgba(255,80,16,.08) 60%,transparent)}
-section>*{position:relative}
-.head{display:flex;justify-content:space-between;align-items:baseline}h2{font-size:35px;font-weight:780;font-stretch:108%;letter-spacing:-.015em}.head span{font-size:21px;color:#a09b93}
-.hero{font-size:212px;line-height:.86;font-weight:880;font-stretch:114%;letter-spacing:-.045em;margin:24px 0 0 -8px;padding:6px 20px 14px 0;width:max-content;
- background:linear-gradient(100deg,#ff4a14,#ff8a24 42%,#ffc45e 74%,#fff1cf);-webkit-background-clip:text;color:transparent;filter:drop-shadow(0 0 26px rgba(255,110,26,.42))}
-.what{font-size:29px;font-weight:700;margin:8px 0 18px}.what em{font-style:normal;color:#a3abb5;font-weight:500}
-.row{display:grid;grid-template-columns:268px 1fr 104px;align-items:center;flex:1;border-top:1px solid #25252b;font-size:25px;white-space:nowrap}
-.row span{color:#c9c5bd}.row div{font-size:31px;font-weight:780;font-stretch:104%;letter-spacing:-.015em}.row div em{font-style:normal;font-weight:520;color:#8d949e}.row small{font-size:20px;font-weight:500;color:#a09b93;margin-left:7px;letter-spacing:0}
-.row b{text-align:right;font-size:31px;font-weight:820;color:#ffc15a;letter-spacing:-.02em}.row b.flat{color:#7f8590;font-weight:600}
-footer{display:flex;justify-content:space-between;font-size:18.5px;color:#8e8a83}footer b{color:#edeae3;font-weight:650}
+body{width:1600px;height:900px;overflow:hidden;background:#050506;color:#edeae3;font-family:Sans,'Noto Sans',sans-serif;padding:34px 56px 24px;display:flex;flex-direction:column;position:relative}
+body::before,body::after{content:"";position:absolute;top:-130px;width:900px;height:760px;background:radial-gradient(closest-side,rgba(255,92,18,.34),rgba(255,80,16,.10) 58%,transparent)}
+body::before{left:180px}body::after{left:880px}
+body>*{position:relative;z-index:1}
+.grid{flex:1;display:grid;grid-template-columns:206px repeat(2,minmax(0,1fr));grid-template-rows:62px 322px repeat(4,1fr);column-gap:42px}
+.name{font-size:36px;font-weight:800;font-stretch:110%;letter-spacing:-.02em;align-self:center;white-space:nowrap}.name small{font-size:20px;font-weight:450;color:#a09b93;margin-left:12px;letter-spacing:0}
+.card{font-size:22px;line-height:1.25;color:#a09b93;align-self:center}.card b{color:#edeae3;font-weight:720}
+.lab{display:flex;flex-direction:column;justify-content:center;font-size:29px;font-weight:740;letter-spacing:-.01em;border-top:1px solid #2a2a30}
+.lab small{font-size:19px;font-weight:450;color:#a09b93;margin-top:3px;letter-spacing:0}.top{border-top:0}
+.hero{display:flex;flex-direction:column;justify-content:center;padding-bottom:16px}
+.pct{font-size:214px;line-height:.84;font-weight:890;font-stretch:116%;letter-spacing:-.055em;margin-left:-9px;padding:4px 20px 12px 0;width:max-content;
+ background:linear-gradient(100deg,#ff4210,#ff8420 40%,#ffc25a 74%,#fff3d6);-webkit-background-clip:text;color:transparent;filter:drop-shadow(0 0 30px rgba(255,110,26,.5))}
+.nums{font-size:35px;font-weight:800;font-stretch:104%;letter-spacing:-.015em;white-space:nowrap}.nums em{font-style:normal;font-weight:520;color:#9aa1ab}.nums small{font-size:20px;font-weight:480;color:#a09b93;margin-left:7px;letter-spacing:0}
+.hero .nums{font-size:42px;margin-top:8px}.hero .nums small{font-size:24px}
+.cell{display:grid;grid-template-columns:1fr auto;align-content:center;align-items:center;row-gap:9px;border-top:1px solid #2a2a30}
+.cell>b{font-size:60px;line-height:1;font-weight:850;font-stretch:110%;letter-spacing:-.04em;color:#ffb84d}.cell>b.flat{color:#7b818b;font-weight:640;font-size:44px}
+.bar{grid-column:1/3;height:9px;border-radius:5px;background:#1c1c21;position:relative;overflow:hidden}.hero .bar{height:13px;border-radius:7px;margin-top:16px}
+.bar i,.bar u{position:absolute;left:0;top:0;bottom:0}.bar u{background:linear-gradient(90deg,#ff5a1f,#ffc15a)}.bar i{background:#565d68}
+.less u{background:linear-gradient(90deg,#ff5a1f,#ffc15a);z-index:1}.flatbar u{background:#6d747f}
+footer{display:flex;justify-content:space-between;font-size:18px;color:#8e8a83;margin-top:12px}footer b{color:#edeae3;font-weight:650}
 </style>
-<header><h1>Same RX 7900 XTX. Faster again.</h1><div class="when">vs our last setup, 22 Dec 2026</div></header>
-<main></main>
-<footer><span>One user, T=0. Decode on code: average of seven tasks. TTFT: time to first token.</span><span>Custom engine build by <b>enigmalabz</b></span></footer>
+<div class="grid"></div>
+<footer><span>22 Dec 2026 vs our previous setup. One user, T=0, code: seven tasks. TTFT: time to first token.</span><span>Custom engine build by <b>enigmalabz</b></span></footer>
 <script>
-// [label, before, now, unit]. For seconds, less is better. Conditions and raw files: README
-const DATA=[
- {model:'Qwen4 35B',ctx:'450K context',code:[299.9,386.3],rows:[
-  ['Decode at 440K',227.1,254.6,'tok/s'],['Prefill, 32K',4215,4001,'tok/s'],['Prefill, 440K',3934,3962,'tok/s'],['TTFT, chat at 440K',1.37,.55,'s']]},
- {model:'Muse Glimmer 1.5 30B',ctx:'500K context',code:[114.2,189.6],rows:[
-  ['Decode at 119K',60.7,94.4,'tok/s'],['Prefill, 30K',758.2,1105.9,'tok/s'],['Prefill, 119K',630.5,914.1,'tok/s'],['TTFT, 30K prompt',40.0,27.5,'s']]}];
+// Rows of [label, unit, [note, before, now] per model]. For seconds, less is better. Conditions and raw files: README
+const MODELS=[['Qwen4 35B','450K window'],['Muse Glimmer 1.5 30B','500K window']];
+const ROWS=[
+ ['Decode','tok/s',['code',299.9,386.3],['code',114.2,189.6]],
+ ['Decode, long','tok/s',['at 440K',227.1,254.6],['at 119K',60.7,94.4]],
+ ['Prefill','tok/s',['32K prompt',4215,4001],['30K prompt',758.2,1105.9]],
+ ['Prefill, long','tok/s',['440K prompt',3934,3962],['119K prompt',630.5,914.1]],
+ ['TTFT','s',['next question at 440K',1.37,.55],['new 30K prompt',40.0,27.5]]];
 const f=(n,u)=>u==='s'?n.toFixed(n<10?2:1):Math.round(n).toLocaleString('en-US');
 const g=(a,b)=>{const p=Math.round((b/a-1)*100);return (p<0?'−':'+')+Math.abs(p)+'%'};
-document.querySelector('main').innerHTML=DATA.map(m=>`<section><div class="head"><h2>${m.model}</h2><span>${m.ctx}</span></div><div class="hero">${g(...m.code)}</div>
-<div class="what">decode on code <em>&nbsp;${f(m.code[0])} →</em> ${f(m.code[1])} tok/s</div>${m.rows.map(([l,a,b,u])=>{const win=u==='s'?b<a:b>a*1.03;return `<div class="row"><span>${l}</span><div><em>${f(a,u)} →</em> ${f(b,u)}<small>${u}</small></div><b class="${win?'':'flat'}">${g(a,b)}</b></div>`}).join('')}</section>`).join('');
+const bar=(a,b,u,win)=>{const m=Math.max(a,b),i=`<i style="width:${100*a/m}%"></i>`,n=`<u style="width:${100*b/m}%"></u>`;return u==='s'?`<div class="bar less">${i}${n}</div>`:`<div class="bar ${win?'':'flatbar'}">${n}${win?i:''}</div>`};
+const nums=([note,a,b],u)=>`<div class="nums"><em>${f(a,u)} →</em> ${f(b,u)}<small>${u}</small><small>${note}</small></div>`;
+document.querySelector('.grid').innerHTML=`<div class="card">One <b>RX 7900 XTX</b></div>`+MODELS.map(([n,c])=>`<div class="name">${n}<small>${c}</small></div>`).join('')+
+ROWS.map(([l,u,...m],k)=>k?`<div class="lab">${l}</div>`+m.map(c=>{const win=u==='s'?c[2]<c[1]:c[2]>c[1]*1.03;return `<div class="cell">${nums(c,u)}<b class="${win?'':'flat'}">${g(c[1],c[2])}</b>${bar(c[1],c[2],u,win)}</div>`}).join('')
+ :`<div class="lab top" style="font-size:40px">${l}</div>`+m.map(c=>`<div class="hero"><div class="pct">${g(c[1],c[2])}</div>${nums(c,u)}${bar(c[1],c[2],u,true)}</div>`).join('')).join('');
 </script></html>
