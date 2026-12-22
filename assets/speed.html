@@ -1,59 +1,37 @@
 <!doctype html>
 <!-- Source of speed.png. Edit DATA, then: bash render.sh -->
-<html lang="en"><meta charset="utf-8"><title>Two big models. One RX 7900 XTX.</title>
+<html lang="en"><meta charset="utf-8"><title>Same card, faster again</title>
 <style>
 @font-face{font-family:Sans;src:url(fonts/mona-sans-latin.woff2);font-weight:200 900;font-stretch:75% 125%}
-@font-face{font-family:Mono;src:url(fonts/martian-mono-latin.woff2);font-weight:100 800;font-stretch:75% 112.5%}
 *{box-sizing:border-box;margin:0}
-body{width:1600px;height:900px;overflow:hidden;background:#050506;font-family:Sans,'Noto Sans',sans-serif}
-svg{display:block}text{fill:#edeae3}
-.h1{font-size:64px;font-weight:840;font-stretch:120%;letter-spacing:-.03em}.sub{font-size:23px;fill:#a09b93}
-.model{font-size:38px;font-weight:780;font-stretch:110%;letter-spacing:-.015em}.ctx{font-size:21px;fill:#a09b93}
-.big{font-size:150px;font-weight:870;font-stretch:112%;letter-spacing:-.04em}
-.unit{font-size:27px;font-weight:620}.gain{font-size:42px;font-weight:820;font-stretch:108%;fill:#ffc15a}
-.scale{font:500 17px Mono;fill:#77736c}.was{font-size:20px;font-weight:560;fill:#c3cad3}
-.num{font-size:58px;font-weight:810;font-stretch:108%;letter-spacing:-.035em}.lab{font-size:21px;fill:#bdb9b1}.note{font-size:20px;fill:#a3abb5}
-.foot{font-size:19px;fill:#8e8a83}tspan.b{fill:#edeae3;font-weight:650}tspan.g{fill:#ffc15a;font-weight:720}
-</style><body><script>
-// [before, now] in tokens per second. Qwen4 prefill was 4,215 before: a note instead of a gain (see README)
+body{width:1600px;height:900px;overflow:hidden;background:#050506;color:#edeae3;font-family:Sans,'Noto Sans',sans-serif;padding:40px 60px 28px;display:flex;flex-direction:column}
+header{display:flex;justify-content:space-between;align-items:baseline}
+h1{font-size:50px;font-weight:830;font-stretch:116%;letter-spacing:-.03em}.when{font-size:23px;color:#a09b93}
+main{flex:1;display:grid;grid-template-columns:1fr 1fr;gap:28px;margin:24px 0 18px}
+section{position:relative;overflow:hidden;background:#0b0b0e;border:1px solid #29292f;border-radius:28px;padding:26px 36px 14px;display:flex;flex-direction:column}
+section::before{content:"";position:absolute;left:-200px;top:-120px;width:1000px;height:600px;background:radial-gradient(closest-side,rgba(255,96,20,.32),rgba(255,80,16,.08) 60%,transparent)}
+section>*{position:relative}
+.head{display:flex;justify-content:space-between;align-items:baseline}h2{font-size:35px;font-weight:780;font-stretch:108%;letter-spacing:-.015em}.head span{font-size:21px;color:#a09b93}
+.hero{font-size:212px;line-height:.86;font-weight:880;font-stretch:114%;letter-spacing:-.045em;margin:24px 0 0 -8px;padding:6px 20px 14px 0;width:max-content;
+ background:linear-gradient(100deg,#ff4a14,#ff8a24 42%,#ffc45e 74%,#fff1cf);-webkit-background-clip:text;color:transparent;filter:drop-shadow(0 0 26px rgba(255,110,26,.42))}
+.what{font-size:29px;font-weight:700;margin:8px 0 18px}.what em{font-style:normal;color:#a3abb5;font-weight:500}
+.row{display:grid;grid-template-columns:268px 1fr 104px;align-items:center;flex:1;border-top:1px solid #25252b;font-size:25px;white-space:nowrap}
+.row span{color:#c9c5bd}.row div{font-size:31px;font-weight:780;font-stretch:104%;letter-spacing:-.015em}.row div em{font-style:normal;font-weight:520;color:#8d949e}.row small{font-size:20px;font-weight:500;color:#a09b93;margin-left:7px;letter-spacing:0}
+.row b{text-align:right;font-size:31px;font-weight:820;color:#ffc15a;letter-spacing:-.02em}.row b.flat{color:#7f8590;font-weight:600}
+footer{display:flex;justify-content:space-between;font-size:18.5px;color:#8e8a83}footer b{color:#edeae3;font-weight:650}
+</style>
+<header><h1>Same RX 7900 XTX. Faster again.</h1><div class="when">vs our last setup, 22 Dec 2026</div></header>
+<main></main>
+<footer><span>One user, T=0. Decode on code: average of seven tasks. TTFT: time to first token.</span><span>Custom engine build by <b>enigmalabz</b></span></footer>
+<script>
+// [label, before, now, unit]. For seconds, less is better. Conditions and raw files: README
 const DATA=[
- {model:'Qwen4 35B',ctx:'450K context',code:[299.9,386.3],prose:[215.3,234.4],prefill:[4215,3984],prefillNote:'about the same as before'},
- {model:'Muse Glimmer 1.5 30B',ctx:'500K context',code:[114.2,189.6],prose:[63.1,93.4],prefill:[758.2,1105.9]}];
-const MAX=400, A0=-225, SPAN=270, R=214, CY=432, SEG=100;
-const RAMP=[[0,'#6d1f16'],[.22,'#c4301a'],[.42,'#ff5a1f'],[.62,'#ff8a24'],[.82,'#ffc15a'],[1,'#fff1cf']];
-const hex=c=>[1,3,5].map(i=>parseInt(c.slice(i,i+2),16));
-const heat=t=>{const i=Math.max(1,RAMP.findIndex(([p])=>p>=t)),[a,x]=RAMP[i-1],[b,y]=RAMP[i],k=(t-a)/(b-a);return `rgb(${hex(x).map((v,j)=>Math.round(v+(hex(y)[j]-v)*k))})`};
-const P=(cx,r,v)=>{const a=(A0+SPAN*v/MAX)*Math.PI/180;return [cx+r*Math.cos(a),CY+r*Math.sin(a)]};
-const f=n=>Math.round(n).toLocaleString('en-US'), g=([a,b])=>`+${Math.round((b/a-1)*100)}%`;
-const seg=(cx,r0,r1,v0,v1)=>{const p=[P(cx,r0,v0),P(cx,r1,v0),P(cx,r1,v1),P(cx,r0,v1)];return 'M'+p.map(q=>q.map(n=>n.toFixed(2)).join(' ')).join('L')+'Z'};
-function dial(m,cx){
-  const [was,now]=m.code, step=MAX/SEG; let off='',lit='',hot='';
-  for(let i=0;i<SEG;i++){const v0=i*step+step*.13,v1=(i+1)*step-step*.13,mid=(v0+v1)/2,gained=mid>was;
-    const d=seg(cx,R,R+(gained&&mid<=now?50:42),v0,v1);
-    if(mid>now)off+=`<path d="${d}" fill="#1b1b20"/>`;
-    else if(gained)hot+=`<path d="${d}" fill="${heat(Math.min(1,.25+mid/MAX*.8))}"/>`;
-    else lit+=`<path d="${d}" fill="${heat(mid/MAX*.86)}" opacity=".62"/>`;}
-  let ticks='';for(let v=0;v<=MAX;v+=100){const [x,y]=P(cx,R-24,v);ticks+=`<text class="scale" x="${x}" y="${y+6}" text-anchor="middle">${v}</text>`}
-  const a=P(cx,R-6,was),b=P(cx,R+64,was),c=P(cx,R+80,was),side=c[0]>cx+20?'start':c[0]<cx-20?'end':'middle';
-  const y=CY+266;
-  return `<ellipse cx="${cx}" cy="${CY+6}" rx="370" ry="330" fill="url(#glow)" opacity="${.45+now/MAX*.55}"/>
-  <circle cx="${cx}" cy="${CY}" r="${R-52}" fill="url(#hub)"/>${off}${lit}<g filter="url(#bloom)">${hot}</g>${hot}${ticks}
-  <path d="M${a}L${b}" stroke="#dfe5ec" stroke-width="4" stroke-linecap="round"/><text class="was" x="${c[0]}" y="${c[1]+7}" text-anchor="${side}">was ${f(was)}</text>
-  <text class="big" x="${cx-5}" y="${CY+38}" text-anchor="middle" style="fill:url(#num)">${f(now)}</text>
-  <text class="unit" x="${cx}" y="${CY+87}" text-anchor="middle">tok/s on code</text>
-  <text class="gain" x="${cx}" y="${CY+146}" text-anchor="middle">${g(m.code)}</text>
-  <text class="model" x="${cx}" y="${CY+216}" text-anchor="middle">${m.model}</text>
-  <text class="ctx" x="${cx}" y="${CY+247}" text-anchor="middle">${m.ctx}</text>
-  ${[['Prose',m.prose,cx-165],['Prefill',m.prefill,cx+165]].map(([l,v,x])=>`<text class="num" text-anchor="middle" x="${x}" y="${y+80}">${f(v[1])}</text>
-  <text class="lab" text-anchor="middle" x="${x}" y="${y+112}">${l}, tok/s</text><text class="note" text-anchor="middle" x="${x}" y="${y+140}">${l==='Prefill'&&m.prefillNote||`was ${f(v[0])} <tspan class="g" dx="6">${g(v)}</tspan>`}</text>`).join('')}
-  <path d="M${cx} ${y+36}V${y+140}" stroke="#2c2c32" stroke-width="1.5"/>`}
-document.body.innerHTML=`<svg width="1600" height="900" viewBox="0 0 1600 900"><defs>
- <radialGradient id="glow"><stop offset="0" stop-color="#ff5a14" stop-opacity=".34"/><stop offset=".55" stop-color="#ff4a10" stop-opacity=".10"/><stop offset="1" stop-color="#ff4a10" stop-opacity="0"/></radialGradient>
- <radialGradient id="hub"><stop offset="0" stop-color="#050506" stop-opacity=".9"/><stop offset=".8" stop-color="#050506" stop-opacity=".55"/><stop offset="1" stop-color="#050506" stop-opacity="0"/></radialGradient>
- <linearGradient id="num" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset=".55" stop-color="#ffe9c4"/><stop offset="1" stop-color="#ffb04a"/></linearGradient>
- <filter id="bloom" x="-60%" y="-60%" width="220%" height="220%"><feGaussianBlur stdDeviation="15"/><feComponentTransfer><feFuncA type="linear" slope="1.5"/></feComponentTransfer></filter></defs>
- <text class="h1" x="800" y="92" text-anchor="middle">Two big models. One RX 7900 XTX.</text>
- ${dial(DATA[0],420)}${dial(DATA[1],1180)}
- <path d="M800 190V840" stroke="#1d1d22" stroke-width="1.5"/>
- <text class="foot" x="60" y="880">Average tokens per second on one 24 GB card, 22 Dec 2026</text><text class="foot" x="1540" y="880" text-anchor="end">Custom engine build by <tspan class="b">enigmalabz</tspan></text></svg>`;
-</script></body></html>
+ {model:'Qwen4 35B',ctx:'450K context',code:[299.9,386.3],rows:[
+  ['Decode at 440K',227.1,254.6,'tok/s'],['Prefill, 32K',4215,4001,'tok/s'],['Prefill, 440K',3934,3962,'tok/s'],['TTFT, chat at 440K',1.37,.55,'s']]},
+ {model:'Muse Glimmer 1.5 30B',ctx:'500K context',code:[114.2,189.6],rows:[
+  ['Decode at 119K',60.7,94.4,'tok/s'],['Prefill, 30K',758.2,1105.9,'tok/s'],['Prefill, 119K',630.5,914.1,'tok/s'],['TTFT, 30K prompt',40.0,27.5,'s']]}];
+const f=(n,u)=>u==='s'?n.toFixed(n<10?2:1):Math.round(n).toLocaleString('en-US');
+const g=(a,b)=>{const p=Math.round((b/a-1)*100);return (p<0?'−':'+')+Math.abs(p)+'%'};
+document.querySelector('main').innerHTML=DATA.map(m=>`<section><div class="head"><h2>${m.model}</h2><span>${m.ctx}</span></div><div class="hero">${g(...m.code)}</div>
+<div class="what">decode on code <em>&nbsp;${f(m.code[0])} →</em> ${f(m.code[1])} tok/s</div>${m.rows.map(([l,a,b,u])=>{const win=u==='s'?b<a:b>a*1.03;return `<div class="row"><span>${l}</span><div><em>${f(a,u)} →</em> ${f(b,u)}<small>${u}</small></div><b class="${win?'':'flat'}">${g(a,b)}</b></div>`}).join('')}</section>`).join('');
+</script></html>

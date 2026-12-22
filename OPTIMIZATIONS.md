@@ -1,8 +1,6 @@
 # Everything that made these models faster
 
-![+150% faster code on one RX 7900 XTX](assets/optimizations.png)
-
-One list for Qwen4 35B and Muse Glimmer 1.5 30B on one stock RX 7900 XTX. **+150%** is Qwen4 writing code, average of seven tasks at T=0: 154.5 tok/s with our llama.cpp HIP setup of 11 December, 386.3 with the current one, same client, same card, both measured on 22 December. Glimmer went from 114.2 to 189.6 on the same tasks.
+One list for Qwen4 35B and Muse Glimmer 1.5 30B on one stock RX 7900 XTX. How the current setups compare with the previous ones is in the [README](README.md).
 
 Each row was measured on its own, before and after that one change. The rows do not add up: they speed up different things, and some belong to an engine we have since replaced.
 
