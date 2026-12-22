@@ -13,6 +13,8 @@ One stock **RX 7900 XTX · 24 GB · Linux**. Pick a model below. Each folder inc
 
 Code is seven tasks (Python, Rust, Java, JSON and a file edit), prose is three. Qwen4 answers without thinking, up to 400 tokens; Glimmer with low reasoning, up to 800, reasoning included. Answers differ between setups. Raw results: [Qwen4](qwen4-35b-a3b-sc117/citri/results/), [Glimmer](muse-glimmer-1.5-30b/citri/speed.jsonl). The image is [code](assets/speed.html) too.
 
+**[Everything that made them faster](OPTIMIZATIONS.md)**: 18 changes, each with its own measured gain.
+
 ## [Qwen4 35B-A3B · SC117](qwen4-35b-a3b-sc117/)
 
 Vulkan / RADV · GSQ-RCO IQ3_XXS · 450,560-token window with Q8_0 KV in under 20 GiB of VRAM. Two engines, same weights:

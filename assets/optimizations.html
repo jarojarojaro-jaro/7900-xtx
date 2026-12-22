@@ -1,0 +1,52 @@
+<!doctype html>
+<!-- Source of optimizations.png. Edit DATA, then: bash render.sh optimizations -->
+<html lang="en"><meta charset="utf-8"><title>+150% on the same card</title>
+<style>
+@font-face{font-family:Sans;src:url(fonts/mona-sans-latin.woff2);font-weight:200 900;font-stretch:75% 125%}
+*{box-sizing:border-box;margin:0}
+body{width:1600px;height:900px;overflow:hidden;background:#050506;color:#edeae3;font-family:Sans,'Noto Sans',sans-serif;padding:34px 60px 26px;display:flex;flex-direction:column;position:relative}
+body::before{content:"";position:absolute;left:-260px;top:-300px;width:1500px;height:900px;background:radial-gradient(closest-side,rgba(255,96,20,.30),rgba(255,80,16,.08) 60%,transparent)}
+body>*{position:relative}
+header{display:flex;align-items:center;gap:40px;height:276px}
+.hero{font-size:290px;line-height:.8;font-weight:880;font-stretch:116%;letter-spacing:-.045em;margin-left:-10px;padding:20px 14px 22px 0;white-space:nowrap;
+ background:linear-gradient(100deg,#ff4a14,#ff8a24 42%,#ffc45e 72%,#fff1cf);-webkit-background-clip:text;color:transparent;filter:drop-shadow(0 0 34px rgba(255,110,26,.42))}
+h1{font-size:44px;line-height:1.08;font-weight:800;font-stretch:110%;letter-spacing:-.02em}
+.sub{font-size:26px;line-height:1.45;white-space:nowrap;color:#bdb9b1;margin-top:16px}.sub b{color:#edeae3;font-weight:700}
+main{flex:1;display:grid;grid-template-columns:1fr 1fr;gap:56px;margin-top:22px}
+.head{display:flex;justify-content:space-between;align-items:baseline;border-bottom:3px solid #ff7a1f;padding-bottom:11px}
+h2{font-size:31px;font-weight:780;font-stretch:108%;letter-spacing:-.015em}.tot{font-size:23px;color:#bdb9b1}.tot b{color:#ffc15a;font-weight:780;margin-left:8px}
+li{list-style:none;display:flex;align-items:baseline;height:47px;padding-top:7px;border-bottom:1px solid #202025;font-size:24.5px;font-weight:560;white-space:nowrap}
+ul{padding:0}li span{color:#8f8b84;font-size:20px;font-weight:430;margin-left:12px}li b{margin-left:auto;color:#ffc15a;font-size:27px;font-weight:800;font-stretch:106%;letter-spacing:-.01em}
+footer{display:flex;justify-content:space-between;font-size:18.5px;color:#8e8a83}footer b{color:#edeae3;font-weight:650}
+</style>
+<header><div class="hero"></div><div><h1>faster code.<br>Same graphics card.</h1><div class="sub"></div></div></header>
+<main></main>
+<footer><span>Each gain was measured on its own, some on an earlier engine, so they do not add up.</span><span>Custom engine build by <b>enigmalabz</b></span></footer>
+<script>
+// [name, what it speeds up, gain]. Sources and test conditions: README, "What worked"
+const DATA=[
+ {model:'Qwen4 35B',code:[154.5,386.3],rows:[
+  ['Half-precision reading, bigger batches','reading','+88%'],
+  ['Vulkan engine instead of HIP','writing','+59%'],
+  ['Drafting 7 tokens ahead','code','+29%'],
+  ['One-pass block selection','reading 440K','+13.5%'],
+  ['Drafting only what pays off','writing, T=0.7','+12%'],
+  ['Kernels reshaped for this model','writing','+7%'],
+  ['Copying straight from your file','edits','+6%'],
+  ['Expert steps merged into one pass','writing','+4%'],
+  ['Embeddings moved to system RAM','VRAM','−1 GB']]},
+ {model:'Muse Glimmer 1.5 30B',code:[114.2,189.6],rows:[
+  ['Vulkan engine instead of HIP','code','+56%'],
+  ['Reading the 8-bit cache directly','writing at 496K','+18%'],
+  ['Leaner memory plan, 2× batches','reading','+15%'],
+  ['Attention split by prompt, not window','reading','+10.5%'],
+  ['Batches doubled again','reading','+8%'],
+  ['Drafting up to 15 tokens ahead','code, T=0.7','+8%'],
+  ['24-bit integer math','writing','+3%'],
+  ['No padding on short prompts','first word','−33% wait'],
+  ['Chat history kept in RAM','back to a long chat','54 s → 1.9 s']]}];
+const g=([a,b])=>`+${Math.round((b/a-1)*100)}%`, r=Math.round, [q,m]=DATA;
+document.querySelector('.hero').textContent=g(q.code);
+document.querySelector('.sub').innerHTML=`<b>Qwen4 35B, ${r(q.code[0])} → ${r(q.code[1])} tok/s</b><br>One RX 7900 XTX, 11 to 22 December`;
+document.querySelector('main').innerHTML=DATA.map(d=>`<section><div class="head"><h2>${d.model}</h2><div class="tot">code ${r(d.code[0])} → ${r(d.code[1])} tok/s<b>${g(d.code)}</b></div></div><ul>${d.rows.map(([n,w,v])=>`<li>${n}<span>${w}</span><b>${v}</b></li>`).join('')}</ul></section>`).join('');
+</script></html>
