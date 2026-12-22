@@ -34,7 +34,7 @@ tar -xzf llama-60fe89e.tar.gz --strip-components=1 -C engine/deps/llama.cpp
 tar -xzf core-30c9da622.tar.gz --strip-components=2 -C core --wildcards '*/lib/*'
 patch --batch --fuzz=0 -d core -p2 < "$root/live-fork.patch"
 patch --batch --fuzz=0 -d engine/deps/llama.cpp -p1 < "$root/ngram-loader.patch"
-for p in ngram-shard sampled-window; do patch --batch --fuzz=0 -d engine -p1 < "$root/$p.patch"; done
+for p in ngram-shard sampled-window block-cutoff; do patch --batch --fuzz=0 -d engine -p1 < "$root/$p.patch"; done
 gem_lib() {
     fetch "https://rubygems.org/gems/$1.gem" "$1.gem" "$2"
     tar -xOf "$1.gem" data.tar.gz | tar -xzf - -C deps lib

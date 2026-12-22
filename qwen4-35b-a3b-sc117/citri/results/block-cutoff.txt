@@ -1,0 +1,9 @@
+== before, 439,976 cold tokens
+prefill 439976 tokens at batch 4096 in 126.078 s (3489.7 tokens/s), including 0.018 s drafter injection
+prompt eval 439977 tokens in 126.084 s (3489.6 tokens/s)
+== with block-cutoff.patch
+prefill 439976 tokens at batch 4096 in 111.050 s (3962.0 tokens/s), including 0.019 s drafter injection
+prompt eval 439977 tokens in 111.056 s (3961.8 tokens/s)
+== MD5 of the whole state after 439,977 tokens (30 K/V ranges, 71 recurrent states)
+before: STATE 439977 tokens: 30 K/V ranges, 5068534400 bytes, 14dd1f43db3a46157614ca7ca93b5605; 71 recurrent states f13484e06aca6fe124e10239a6ec91d8
+patched: STATE 439977 tokens: 30 K/V ranges, 5068534400 bytes, 14dd1f43db3a46157614ca7ca93b5605; 71 recurrent states f13484e06aca6fe124e10239a6ec91d8

@@ -1,0 +1,215 @@
+diff -urN a/ext/citri/engine/qwen4/rx7900xtx/shaders.mk b/ext/citri/engine/qwen4/rx7900xtx/shaders.mk
+--- a/ext/citri/engine/qwen4/rx7900xtx/shaders.mk
++++ b/ext/citri/engine/qwen4/rx7900xtx/shaders.mk
+@@ -167,8 +167,8 @@
+ 
+ all: build/qwen4_cutoff_prompt.spv
+ 
+-build/qwen4_cutoff_prompt.spv: shaders/qwen4_cutoff.comp | build
+-	glslc --target-env=vulkan1.3 -O -DPROMPT $< -o $@
++build/qwen4_cutoff_prompt.spv: shaders/qwen4_cutoff_prompt.comp | build
++	glslc --target-env=vulkan1.3 -O $< -o $@
+ 
+ all: build/qwen4_iq4_matrix_prompt.spv build/qwen4_q8_matrix_prompt.spv
+ 
+diff -urN a/shaders/qwen4_cutoff_prompt.comp b/shaders/qwen4_cutoff_prompt.comp
+--- a/shaders/qwen4_cutoff_prompt.comp
++++ b/shaders/qwen4_cutoff_prompt.comp
+@@ -0,0 +1,197 @@
++#version 460
++#extension GL_KHR_shader_subgroup_arithmetic : require
++#extension GL_KHR_shader_subgroup_ballot : require
++#extension GL_EXT_control_flow_attributes : require
++// Exact top `keep` pools of one prompt row, one row per workgroup, in the order of qwen4_cutoff.comp: scores above
++// the cutoff by position, then ties by position. A cutoff guessed from a sample collects the candidates in one read
++// of the scores. At least `keep` candidates prove that no pool below the guess belongs to the result; otherwise the
++// histogram path of the original shader answers.
++layout(local_size_x=256) in;
++layout(binding=0,std430) buffer Arena { uint w[]; };
++layout(push_constant) uniform Params { uint scores,selected,last,position,keep,stride,first; } p;
++
++#ifndef LOADS
++#define LOADS 8          // score loads in flight per lane: a loop with one waits for memory on every step
++#endif
++const uint BITS=0, BIT_WORDS=4096, VALUES=4096, IDS=6144, CAP=2048;
++shared uint pool[8192];  // position bitmap (or the sample, or the coarse histograms), candidate scores, candidate positions
++shared uint waves[32],histogram[256];
++shared uint rank_in_bucket,threshold,tail,greater_count,bucket,bucket_size;
++uint lane=gl_SubgroupID*gl_SubgroupSize+gl_SubgroupInvocationID;
++
++uint prefix_count(uint count) {
++    uint prefix=subgroupExclusiveAdd(count),total=subgroupAdd(count);
++    if(subgroupElect()) waves[gl_SubgroupID]=total;
++    barrier();
++    for(uint i=0;i<gl_SubgroupID;i++) prefix+=waves[i];
++    return prefix;
++}
++
++// threshold = the value of this ascending rank among `count` scores in the pool.
++void select_rank(uint base,uint count,uint rank) {
++    uint mask=0;
++    barrier();
++    if(lane==0) { threshold=0; rank_in_bucket=rank; }
++    for(int shift=24;shift>=0;shift-=8) {
++        histogram[lane]=0;
++        barrier();
++        for(uint i=lane;i<count;i+=256) {
++            uint v=pool[base+i];
++            if((v&mask)==threshold) atomicAdd(histogram[(v>>shift)&255],1);
++        }
++        barrier();
++        uint here=histogram[lane],remaining=rank_in_bucket,before=prefix_count(here);
++        barrier();
++        if(before<=remaining && remaining<before+here) {
++            threshold|=lane<<shift;
++            rank_in_bucket=remaining-before;
++        }
++        mask|=255u<<shift;
++        barrier();
++    }
++}
++
++void main() {
++    uint token=p.first+gl_WorkGroupID.x;
++    uint scores=p.scores+gl_WorkGroupID.x*p.stride,selected=p.selected+token*(p.keep+1);
++    uint len=w[p.position+token]+1,n=len/4;
++    if(lane==0) w[p.last+token]=4*min(n,p.keep)+len%4-1;
++    if(n<=p.keep) {
++        for(uint i=lane;i<=n;i+=256) w[selected+i]=i;
++        return;
++    }
++    if(lane==0) { tail=0; greater_count=0; }
++
++    bool found=false;
++    if(n<=BIT_WORDS*32) {
++        uint guess=0;
++        if(n>CAP) {
++            // A sample of n/8 scores, at most 4096. Its aim lies 4.5 standard deviations above the expected number of
++            // winners, so too few candidates are rare: one row on the slow path holds up its whole dispatch.
++            uint samples=min(n/8,BIT_WORDS);
++            for(uint base=0;base<samples;base+=256*LOADS) {
++                uint v[LOADS];
++                [[unroll]] for(uint j=0;j<LOADS;j++) v[j]=w[scores+min(base+j*256+lane,samples-1)*n/samples];
++                [[unroll]] for(uint j=0;j<LOADS;j++) if(base+j*256+lane<samples) pool[base+j*256+lane]=v[j];
++            }
++            float expected=float(p.keep)*float(samples)/float(n);
++            select_rank(0,samples,samples-min(samples,uint(expected+4.5*sqrt(expected)+2)));
++            guess=threshold;
++        }
++        for(uint base=0;base<n;base+=256*LOADS) {
++            uint v[LOADS];
++            [[unroll]] for(uint j=0;j<LOADS;j++) v[j]=w[scores+min(base+j*256+lane,n-1)];
++            [[unroll]] for(uint j=0;j<LOADS;j++) {
++                uint i=base+j*256+lane;
++                bool member=i<n && v[j]>=guess;
++                uvec4 ballot=subgroupBallot(member);
++                uint matches=subgroupBallotBitCount(ballot);
++                if(matches!=0) {
++                    uint start=0;
++                    if(subgroupElect()) start=atomicAdd(tail,matches);
++                    start=subgroupBroadcastFirst(start)+subgroupBallotExclusiveBitCount(ballot);
++                    if(member && start<CAP) { pool[VALUES+start]=v[j]; pool[IDS+start]=i; }
++                }
++            }
++        }
++        barrier();
++        uint count=tail;
++        found=count>=p.keep && count<=CAP;
++        if(found) {
++            select_rank(VALUES,count,count-p.keep);
++            // The bitmap restores the position order: first the scores above the cutoff, then the ties that fit.
++            uint words=(n+31)/32,a=words*lane/256,b=words*(lane+1)/256;
++            for(uint i=lane;i<words;i+=256) pool[BITS+i]=0;
++            [[unroll]] for(uint ties=0;ties<2;ties++) {
++                barrier();
++                for(uint i=lane;i<count;i+=256) {
++                    uint v=pool[VALUES+i],id=pool[IDS+i];
++                    if(ties==0 ? v>threshold : v==threshold) atomicOr(pool[BITS+id/32],1u<<(id&31));
++                }
++                barrier();
++                uint here=0;
++                for(uint i=a;i<b;i++) here+=bitCount(pool[BITS+i]);
++                uint at=prefix_count(here)+(ties==0 ? 0 : greater_count);
++                barrier();
++                if(ties==0 && lane==255) greater_count=at+here;
++                for(uint i=a;i<b;i++) {
++                    uint left=pool[BITS+i];
++                    if(left!=0) pool[BITS+i]=0;
++                    while(left!=0 && at<p.keep) {
++                        w[selected+at++]=i*32+findLSB(left);
++                        left&=left-1;
++                    }
++                }
++            }
++        }
++    }
++
++    if(!found) {
++        // The original path: histogram, the cutoff bin, radix select inside it, ordered output.
++        barrier();
++        if(lane==0) tail=0;
++        for(uint g=0;g<8;g++) pool[g*256+lane]=0;
++        barrier();
++        for(uint i=lane;i<n;i+=256)
++            atomicAdd(pool[(gl_SubgroupID&7)*256+uint(clamp(int(w[scores+i]>>20)-888,0,255))],1);
++        barrier();
++        uint local=0;
++        for(uint g=0;g<8;g++) local+=pool[g*256+lane];
++        uint prior=prefix_count(local),rank=n-p.keep;
++        barrier();
++        if(prior<=rank && rank<prior+local) { bucket=lane; bucket_size=local; rank_in_bucket=rank-prior; }
++        barrier();
++        uint mask=0,count=bucket_size;
++        bool compact=count<=CAP;
++        for(uint base=0;compact && base<n;base+=256) {
++            uint i=base+lane,v=w[scores+min(i,n-1)];
++            bool member=i<n && uint(clamp(int(v>>20)-888,0,255))==bucket;
++            uvec4 ballot=subgroupBallot(member);
++            uint matches=subgroupBallotBitCount(ballot);
++            if(matches!=0) {
++                uint start=0;
++                if(subgroupElect()) start=atomicAdd(tail,matches);
++                start=subgroupBroadcastFirst(start)+subgroupBallotExclusiveBitCount(ballot);
++                if(member) pool[VALUES+start]=v;
++            }
++        }
++        barrier();
++        if(!compact && lane==0) rank_in_bucket=rank;
++        if(lane==0) threshold=0;
++        barrier();
++        for(int shift=24;shift>=0;shift-=8) {
++            histogram[lane]=0;
++            barrier();
++            for(uint i=lane;i<(compact ? count : n);i+=256) {
++                uint v=compact ? pool[VALUES+i] : w[scores+i];
++                if((v&mask)==threshold) atomicAdd(histogram[(v>>shift)&255],1);
++            }
++            barrier();
++            uint here=histogram[lane],remaining=rank_in_bucket,before=prefix_count(here);
++            barrier();
++            if(before<=remaining && remaining<before+here) {
++                threshold|=lane<<shift;
++                rank_in_bucket=remaining-before;
++            }
++            mask|=255u<<shift;
++            barrier();
++        }
++        uint a=n*lane/256,b=n*(lane+1)/256,ng=0,ne=0;
++        for(uint i=a;i<b;i++) {
++            uint v=w[scores+i];
++            ng+=uint(v>threshold);
++            ne+=uint(v==threshold);
++        }
++        uint g=prefix_count(ng);
++        barrier();
++        if(lane==255) greater_count=g+ng;
++        barrier();
++        uint e=prefix_count(ne)+greater_count;
++        for(uint i=a;i<b;i++) {
++            uint v=w[scores+i];
++            if(v>threshold) w[selected+g++]=i;
++            else if(v==threshold && e<p.keep) w[selected+e++]=i;
++        }
++    }
++    if(lane==0) w[selected+p.keep]=n;
++}

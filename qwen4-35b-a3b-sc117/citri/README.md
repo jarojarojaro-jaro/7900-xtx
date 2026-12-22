@@ -32,13 +32,14 @@
 | Next question on the same text, first token, s | 0.6 → **0.1** | 0.7 → **0.2** | 0.7 → **0.4** | 1.4 → **0.5** |
 | First read of the text, s | **2.4** → 3.1 | **7.3** → 8.2 | **27.6** → 32.4 | **113.3** → 128.8 |
 
-One run per length. The MTP engine reads new text faster: about 4% more tok/s at 128K, where it also had 14K tokens cached, and 14% at 440K. Both engines found a code hidden in the middle of the 8K, 128K and 440K texts, and both missed the 32K one. Peak VRAM 19,567 MiB.
+One run per length, before [`block-cutoff.patch`](block-cutoff.patch). With it this setup reads 440K tokens in **111.1 s instead of 126.1 s** (same command, one run each, [log](results/block-cutoff.txt)), level with the MTP engine. Both engines found a code hidden in the middle of the 8K, 128K and 440K texts, and both missed the 32K one. Peak VRAM 19,567 MiB.
 
-**Pick this one** for coding, structured output, edits and long sessions. **Pick [MTP](../README.md)** for Polish, for languages the drafter does not know well, or if you mostly send one long document at a time.
+**Pick this one** for coding, structured output, edits and long sessions. **Pick [MTP](../README.md)** for Polish and other languages the drafter does not know well.
 
 ## What we changed
 
 * **Better drafting at any temperature.** Citri chooses how many tokens to draft by their expected value only when decoding greedily. At other temperatures it drafted almost the full window every time and threw most of it away. [`sampled-window.patch`](sampled-window.patch) decides token by token whether one more is worth its time, and learns from what the current text accepts. In a paired test against unpatched Citri: **279 → 313 tok/s at T=0.7 (+12%)** and **282 → 314 at T=1.0 (+11%)**, Polish excluded. The output distribution stays the target model's: the rule sees only tokens already drawn, and [a statistical test](sampled_window_test.rb) checks it.
+* **Reading very long prompts, +13.5% at 440K.** Qwen4's sparse attention picks 512 of up to 112,640 blocks for every token. The original shader reads all scores four times. [`block-cutoff.patch`](block-cutoff.patch) guesses a cutoff from a sample, collects candidates in one read, and falls back to the original method whenever the count does not prove the guess safe. The result is exact: after 440K tokens the whole model state has the same checksums. No change at 32K and below.
 * **Going back to a long chat.** [`live-fork.patch`](live-fork.patch) keeps the original conversation in system RAM when you edit a message or ask a side question. Returning to a 121K-token chat took 0.8 s, against 30 s for reading it again.
 * **Our weights.** Two small patches let the engine use Unsloth's n-gram table from the main setup, so you download it once.
 * **Serving.** [`server.rb`](server.rb) adds forced and named tool calls.
