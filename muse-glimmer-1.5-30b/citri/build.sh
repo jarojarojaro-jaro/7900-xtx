@@ -17,11 +17,12 @@ fetch() {
 }
 fetch https://codeload.github.com/kazuho/citri-museglimmer15-rx7900xtx/tar.gz/f7a581b753d9cb679cadb94314a5ae425e43608d engine.tar.gz 24caeda9d4ab01e1638fbb0aa5d962198cc2ca3e1b5d4c25e52787927fe48d75
 fetch https://codeload.github.com/kazuho/llama.cpp/tar.gz/385e30ae52aa22bfaa56e6f10773e60801e3027b llama.tar.gz 8997b9b433fe93a4dfa65e624a27a0d29bb6ab188dbafb448d13def2fe59a323
-fetch https://codeload.github.com/kazuho/citri/tar.gz/3d8e7f82 core.tar.gz 8affb5b063d0ce5a99c25cc3e88d1e78b7d2c7dd24808f671e772dbcc15b8ec1
+fetch https://codeload.github.com/kazuho/citri/tar.gz/5169e4b08 core-5169e4b08.tar.gz a9bd787c800bb677d388288214f4753077846557b90d6cbb3604b9bfa5d3e27b
 mkdir -p engine/deps/llama.cpp core deps
 tar -xzf engine.tar.gz --strip-components=1 -C engine
 tar -xzf llama.tar.gz --strip-components=1 -C engine/deps/llama.cpp
-tar -xzf core.tar.gz --strip-components=2 -C core --wildcards '*/lib/*'
+tar -xzf core-5169e4b08.tar.gz --strip-components=2 -C core --wildcards '*/lib/*'
+patch --batch --fuzz=0 -d core -p2 < "$root/live-fork.patch"
 gem_lib() {
     fetch "https://rubygems.org/gems/$1.gem" "$1.gem" "$2"
     tar -xOf "$1.gem" data.tar.gz | tar -xzf - -C deps lib

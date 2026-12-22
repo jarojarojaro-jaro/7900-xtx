@@ -1,23 +1,23 @@
-# Qwen4-35B-A3B (SC117 uncensored) on one RX 7900 XTX: 254.7 t/s, 450K context
+# Qwen4-35B-A3B (SC117 uncensored) on one RX 7900 XTX: 259 t/s, 450K context
 
 One consumer Radeon, factory clocks, a 35B MoE model with a 450 560-token context fully in VRAM:
 
 | what | result |
 |---|---:|
-| decode, median of 4 prompts, T=0 | **254.7 t/s** |
-| decode, median of 4 prompts, T=0.7 | 257.5 t/s |
-| English technical answer / Python code / JSON (T=0) | 245.3 / 264.1 / 292.1 t/s |
-| Polish story (T=0) | 172.0 t/s |
-| code edit (copy speculation) | 350.1 t/s |
-| decode at 8K / 32K / 128K / 440K context depth | 265.8 / 237.1 / 248.3 / 231.7 t/s |
-| prefill at 128K / 440K | 4 233 / 3 941 t/s |
+| decode, median of 4 prompts, T=0 | **259.2 t/s** |
+| decode, median of 4 prompts, T=0.7 | 262.1 t/s |
+| English technical answer / Python code / JSON (T=0) | 249.7 / 268.7 / 297.3 t/s |
+| Polish story (T=0) | 176.6 t/s |
+| code edit (copy speculation) | 353.1 t/s |
+| decode at 128K / 440K context depth | 251.5 / 234.5 t/s |
+| prefill at 128K / 440K | 4 228 / 3 934 t/s |
 | time to first token: short prompt / 128K / 440K | 0.11 s / 30.3 s / 111.8 s |
 | second turn on a 128K chat (prefix cache) | 0.11 s (VRAM) / 0.19 s (RAM) |
-| peak VRAM with 440 000 tokens in context | 20 897 MiB of 24 GiB |
+| peak VRAM with the 450 560-token window allocated | **19 929 MiB** of 24 GiB (was 20 899) |
 
 For comparison, stock llama.cpp on the same card, model and benchmark: about 111 t/s decode, 1 220 t/s prefill at 128K and 68 t/s decode at 128K. That makes this setup 2.3× faster in short chat, 3.5× faster in prefill and 3.6× faster at 128K.
 
-All numbers come from `bench/qbench.py`: server-side timing, mean of 2 runs in an ABBA order, measured 2026-12-12. Raw rows are in `bench/results/s5.csv`.
+All numbers come from `bench/qbench.py`: server-side timing, mean of 2 runs in an ABBA order, measured 2026-12-12 (setup S6). On 2026-12-22 we moved the token embeddings to system RAM: 970 MiB less VRAM, identical answers, same speed (`bench/results/s6.txt`). The second-turn times are from S5.
 
 ## What it is
 
@@ -30,7 +30,7 @@ All numbers come from `bench/qbench.py`: server-side timing, mean of 2 runs in a
   - It stays in system RAM.
 - **Engine:** [Maggus407/AMD-XTX-Qwen4-Engine](https://github.com/Maggus407/AMD-XTX-Qwen4-Engine), MIT.
   - It is a Rust + Vulkan inference engine written for Qwen4 on the 7900 XTX.
-  - We pin it at base commit `fdb3d1f` and apply the 18 patches in `patches/`.
+  - We pin it at base commit `fdb3d1f` and apply the 20 patches in `patches/`.
   - The patches add the IQ quant types that SC117 needs, faster expert kernels, a 450K context with Q8_0 KV in VRAM, adaptive MTP and the other changes listed below.
 - **Driver:** Mesa RADV 26.2.8 (Vulkan). No ROCm needed.
 - **API:** OpenAI-compatible `/v1/chat/completions` with streaming, plus `/health` and `/metrics`.
@@ -151,6 +151,8 @@ It pins the server to cores 2-5 and reads GPU power from `card0` hwmon. Some con
 | `AMD_ENGINE_SSE_FIRST_FLUSH` | 1 | send the first streamed token immediately. Short TTFT 207 → 118 ms |
 | `AMD_ENGINE_MVR_IQ_FAST`, `_FUSED_GU`, `AMD_ENGINE_DENSE_VLPR` | 1 | bandwidth kernels: wide IQ loads, fused MoE gate+up+SwiGLU, narrow Q4_K rows. +3.8% decode |
 | `AMD_ENGINE_MV_DECODE_ONCE`, `MVR_IQ_RPG_2048/512`, `ATTN_SPARSE_AHEAD` | 1, 16/64, 2 | kernel shapes tuned for SC117 and the 4-column window. +2.3 to +4.7% on every axis |
+| `AMD_ENGINE_IQ3_WINDOW`, `AMD_ENGINE_HC_QUAD` | adaptive, 8 | share expert reads between neighbouring tokens and mix 8 positions per workgroup. +2.1% decode |
+| `AMD_ENGINE_EMBED_HOST` | 1 | keep the token embedding table in system RAM. Each token reads one 4 KB row, so it frees 970 MiB of VRAM at no measurable cost |
 | `AMD_ENGINE_PLE_POPULATE` | 1 | if the 21.8 GB n-gram table cannot be mlocked (memlock limit), pre-fault it once (1.3 s) |
 
 Lower `CTX` if you need VRAM for something else. VRAM use is about 15.5 GB of weights plus KV that scales with context.
@@ -178,7 +180,9 @@ Each step was kept only if the output stayed bit-identical (MD5) and no benchmar
 | this Vulkan engine + SC117 support (patches 0001-0004), MTP2 | 222.6 | prefill at 128K 1 189 → 2 246 t/s |
 | S3: Q8_0 KV in VRAM, f16 prefill, bandwidth kernels (0005-0014), MTP3 | 241.9 | prefill 4 233 t/s at 128K |
 | S4: adaptive MTP depth, bounded hybrid copy (0015) | 242.8 | Polish +6.1%, code edit +3.4% |
-| S5: kernel shapes for 4 columns, n-gram table populate (0016) | **254.7** | +4.7% |
+| S5: kernel shapes for 4 columns, n-gram table populate (0016) | 254.7 | +4.7% |
+| S6: shared expert reads, wider Q8 mixer groups (0019) | **259.2** | +2.1% |
+| embeddings in system RAM (0020) | 259 | VRAM 20 899 → 19 929 MiB |
 
 Patch 0017 adds live counters to `/metrics` (`amd_engine_live_*`). It does not change speed or output.
 
@@ -189,7 +193,7 @@ Patch 0018 reports the context size in every field clients probe for it: `contex
 - **IQ3_S expanded lookup table in LDS:** −3.9%.
 - **A "quiet tail" draft window:** not bit-identical.
 - **Smaller MTP margins (0,0.25,0.5 and others):** no win on English.
-- **DFlash2 drafter instead of MTP:** slower.
+- **DFlash2 drafter instead of MTP:** tested in Kazuho Oku's [Citri](https://github.com/kazuho/citri-qwen4-rx7900xtx) with the same weights and window: +17% on Python and +50% on JSON, but −26% on Polish and −21% at 128K. We kept MTP.
 - **More draft columns:** the 4-column verify window is the limit, since every extra token costs about 1.8 ms.
 
 ## Credits and licenses

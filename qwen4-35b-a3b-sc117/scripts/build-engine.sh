@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Clone AMD-XTX-Qwen4-Engine at the base commit, apply our 17 patches and build the server.
+# Clone AMD-XTX-Qwen4-Engine at the base commit, apply our 20 patches and build the server.
 # CPU only, no GPU needed. Requires: git, Rust (rustup), glslangValidator in PATH.
 set -euo pipefail
 
@@ -15,11 +15,11 @@ if [ ! -d "$ENGINE_DIR/.git" ]; then
   git clone https://github.com/Maggus407/AMD-XTX-Qwen4-Engine "$ENGINE_DIR"
 fi
 cd "$ENGINE_DIR"
-if git rev-parse --verify -q sc117 >/dev/null; then
-  echo "branch sc117 already exists in $ENGINE_DIR, skipping patch step"
-  git checkout -q sc117
+if git rev-parse --verify -q sc117-s6 >/dev/null; then
+  echo "branch sc117-s6 already exists in $ENGINE_DIR, skipping patch step"
+  git checkout -q sc117-s6
 else
-  git checkout -q -b sc117 "$BASE"
+  git checkout -q -b sc117-s6 "$BASE"
   git -c user.name="${GIT_NAME:-builder}" -c user.email="${GIT_EMAIL:-builder@localhost}" am -q "$HERE"/patches/*.patch
 fi
 git log --oneline -1

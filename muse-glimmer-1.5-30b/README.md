@@ -6,13 +6,14 @@ One user, text only, stock gfx1100, Ubuntu 24.04.5. Both engines use the same [U
 
 ## Our custom inference infrastructure
 
-Kazuho Oku wrote the [Citri Vulkan engine](https://github.com/kazuho/citri-museglimmer15-rx7900xtx/tree/f7a581b753d9cb679cadb94314a5ae425e43608d) and [API core](https://github.com/kazuho/citri/tree/3d8e7f82) (MIT). We use Citri's DFlash2 implementation and mixed KV layout: 16-bit KV in 39 sliding layers and asymmetric 4-bit KV in 13 full-attention layers.
+Kazuho Oku wrote the [Citri Vulkan engine](https://github.com/kazuho/citri-museglimmer15-rx7900xtx/tree/f7a581b753d9cb679cadb94314a5ae425e43608d) and [API core](https://github.com/kazuho/citri/tree/5169e4b08) (MIT). We use Citri's DFlash2 implementation and mixed KV layout: 16-bit KV in 39 sliding layers and asymmetric 4-bit KV in 13 full-attention layers.
 
 Here is what we changed for the RX 7900 XTX:
 
 * **Memory and prefill.** [Our allocation patch](citri/lean.patch) skips unused gate/up buffers and statistics on fused SwiGLU paths. At batch 256, peak VRAM fell from **23,116 to 22,462 MiB**. That freed enough space for batch 512 with the 500K window. On [RFC 9002](https://www.rfc-editor.org/rfc/rfc9002.txt) plus a summary request (21,097 input tokens), prefill rose from **808.15 to 931.43 tok/s (+15.3%)**. We ran 256 → 512 → 256 with the patch, averaging the two controls. All three output hashes matched. [Measurements](citri/prefill.jsonl)
 * **Weight compatibility.** [Our GGUF patch](citri/unsloth.patch) supplies missing RoPE defaults and checks that every Q4_K block has uniform scale and minimum factors before packing. It does not rewrite the downloads. Arbitrary Q4_K files may not work.
 * **Conversation reuse.** We raised Citri's checkpoint budget from 1 to 4 GiB of **system RAM**. After editing a 96,367-token prompt, the server reused **57,344 tokens instead of zero**. The follow-up took **117.02 → 53.07 s**. This saves repeated work rather than making the GPU read faster. [Measurements](citri/edit.jsonl)
+* **Going back to a long chat.** Editing an earlier message or asking a side question used to throw away the tail of the original conversation. [Our patch](citri/live-fork.patch) keeps it in system RAM. On a 97K-token chat, first text after returning came in **54.3 → 1.9 s** after an edit and **102.3 → 2.6 s** after a side question. All six answers matched. The edit itself took 0.7 s longer, and the server used about 1.2 GB more RAM. One run per version, 22 Dec 2026. [Measurements](citri/branch.jsonl)
 * **Serving and measurement.** [Our API adapter](citri/server.rb) adds `/tokenize`, `/apply-template`, engine details in `/props` and handling for required and named tool calls. The [build](citri/build.sh) pins source archives and checksums. The [benchmark](bench.py) separates visible decode from time spent on the full request.
 
 ## Build and launch

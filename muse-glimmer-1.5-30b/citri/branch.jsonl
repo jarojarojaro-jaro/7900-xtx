@@ -1,0 +1,14 @@
+{"arm": "previous", "turn": "warm", "prompt": 166, "cached": 0, "reread": 166, "ttft_s": 28.93, "wall_s": 29.132, "pp": 280.2, "md5": "a1d0c6e83f02", "ok": true, "answer": "42", "rss_mib": 607}
+{"arm": "previous", "turn": "A", "prompt": 96367, "cached": 0, "reread": 96367, "ttft_s": 117.664, "wall_s": 117.919, "pp": 821.3, "md5": "4b9998dce55c", "ok": true, "answer": "837251", "rss_mib": 1787}
+{"arm": "previous", "turn": "edit60", "prompt": 96367, "cached": 57344, "reread": 39023, "ttft_s": 52.903, "wall_s": 53.111, "pp": 741.6, "md5": "6834b4c1b7ca", "ok": true, "answer": "671293", "rss_mib": 1860}
+{"arm": "previous", "turn": "A+1000", "prompt": 97384, "cached": 57344, "reread": 40040, "ttft_s": 54.255, "wall_s": 54.709, "pp": 741.8, "md5": "4b9998dce55c", "ok": true, "answer": "837251", "rss_mib": 1887}
+{"arm": "previous", "turn": "side20K", "prompt": 19564, "cached": 16384, "reread": 3180, "ttft_s": 4.155, "wall_s": 4.675, "pp": 788.5, "md5": "c4ca4238a0b9", "ok": true, "answer": "1", "rss_mib": 1828}
+{"arm": "previous", "turn": "A+2000", "prompt": 98402, "cached": 16384, "reread": 82018, "ttft_s": 102.346, "wall_s": 103.28, "pp": 803.8, "md5": "7705e9685b34", "ok": true, "answer": "1\n837251", "rss_mib": 1878}
+{"arm": "previous", "vram_mib": 23334}
+{"arm": "live-fork", "turn": "warm", "prompt": 166, "cached": 0, "reread": 166, "ttft_s": 9.934, "wall_s": 10.13, "pp": 291.6, "md5": "a1d0c6e83f02", "ok": true, "answer": "42", "rss_mib": 607}
+{"arm": "live-fork", "turn": "A", "prompt": 96367, "cached": 0, "reread": 96367, "ttft_s": 117.341, "wall_s": 117.597, "pp": 823.4, "md5": "4b9998dce55c", "ok": true, "answer": "837251", "rss_mib": 1775}
+{"arm": "live-fork", "turn": "edit60", "prompt": 96367, "cached": 57344, "reread": 39023, "ttft_s": 53.633, "wall_s": 53.852, "pp": 735.8, "md5": "6834b4c1b7ca", "ok": true, "answer": "671293", "rss_mib": 2994}
+{"arm": "live-fork", "turn": "A+1000", "prompt": 97384, "cached": 96366, "reread": 1018, "ttft_s": 1.877, "wall_s": 2.341, "pp": 668.7, "md5": "4b9998dce55c", "ok": true, "answer": "837251", "rss_mib": 3091}
+{"arm": "live-fork", "turn": "side20K", "prompt": 19564, "cached": 16384, "reread": 3180, "ttft_s": 4.247, "wall_s": 4.767, "pp": 790.2, "md5": "c4ca4238a0b9", "ok": true, "answer": "1", "rss_mib": 3117}
+{"arm": "live-fork", "turn": "A+2000", "prompt": 98402, "cached": 97383, "reread": 1019, "ttft_s": 2.647, "wall_s": 3.563, "pp": 445.5, "md5": "7705e9685b34", "ok": true, "answer": "1\n837251", "rss_mib": 3256}
+{"arm": "live-fork", "vram_mib": 23334}

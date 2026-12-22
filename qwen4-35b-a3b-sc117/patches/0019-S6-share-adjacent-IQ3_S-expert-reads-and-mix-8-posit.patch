@@ -1,0 +1,627 @@
+From 3cb889ec6c2ea958ac93c84a86d2e0d7a5205947 Mon Sep 17 00:00:00 2001
+From: jarojarojaro-jaro <jarojarojaro-jaro@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 13:38:45 +0100
+Subject: [PATCH 19/20] S6: share adjacent IQ3_S expert reads and mix 8
+ positions per Q8 workgroup
+
+AMD_ENGINE_IQ3_WINDOW=adaptive and AMD_ENGINE_HC_QUAD=8. Bit-identical output, +2.1% median decode over S5.
+---
+ crates/engine/examples/iq3_bits.rs      | 90 ++++++++++++++++++++++++
+ crates/engine/examples/round_profile.rs | 26 ++++++-
+ crates/engine/src/hc/fused.rs           | 26 +++++--
+ crates/engine/src/matvec.rs             | 37 ++++++++--
+ kernels/hc_up_q8_quad.comp              | 93 +++++++++++++++++++++++++
+ kernels/inc/iq3_pair.glsl               | 29 ++++++++
+ kernels/inc/mvr_iq_2048_gu.glsl         | 46 +++++++++++-
+ kernels/inc/mvr_iq_512_fast.glsl        | 34 ++++++++-
+ kernels/iq3_down_pair.comp              |  8 +++
+ kernels/iq3_down_stripe.comp            |  8 +++
+ kernels/iq3_gate_pair.comp              |  8 +++
+ kernels/iq3_gate_stripe.comp            |  8 +++
+ 12 files changed, 398 insertions(+), 15 deletions(-)
+ create mode 100644 crates/engine/examples/iq3_bits.rs
+ create mode 100644 kernels/hc_up_q8_quad.comp
+ create mode 100644 kernels/inc/iq3_pair.glsl
+ create mode 100644 kernels/iq3_down_pair.comp
+ create mode 100644 kernels/iq3_down_stripe.comp
+ create mode 100644 kernels/iq3_gate_pair.comp
+ create mode 100644 kernels/iq3_gate_stripe.comp
+
+diff --git a/crates/engine/examples/iq3_bits.rs b/crates/engine/examples/iq3_bits.rs
+new file mode 100644
+index 0000000..019a49c
+--- /dev/null
++++ b/crates/engine/examples/iq3_bits.rs
+@@ -0,0 +1,90 @@
++//! Check the two IQ3_S window projections against the original per-slot shaders.
++use engine::matvec::{Batch, MatVec};
++use engine::moe::MoeW;
++use gguf::GgmlType::IQ3_S;
++use gpu::{Gpu, Heap, Staging};
++
++fn main() {
++    let mode = std::env::var("AMD_ENGINE_IQ3_WINDOW").unwrap();
++    assert!(matches!(mode.as_str(), "pair" | "stripe" | "adaptive"));
++    let path = model::gguf::locate::find_model().unwrap();
++    let w = model::Weights::open(&path).unwrap();
++    let g = Gpu::new().unwrap();
++    let (dw, _) = engine::weights::load(&g, &w.model, 0).unwrap();
++    let mv = MatVec::new(&g).unwrap();
++    let layers: Vec<_> = (0..40).map(|i| MoeW::from_weights(&dw, &format!("blk.{i}"))).collect();
++    let gu = layers.iter().find(|m| m.gate.ty == IQ3_S && m.up.ty == IQ3_S).unwrap();
++    let down = layers.iter().find(|m| m.down.ty == IQ3_S).unwrap().down;
++    let ids = g.buffer(Heap::Device, 128).unwrap();
++    let x = g.buffer(Heap::Device, 32 * 512 * 4).unwrap();
++    let y = g.buffer(Heap::Device, 32 * 2048 * 4).unwrap();
++    let mut st = Staging::new(&g, 131072).unwrap();
++    let mut total = 0;
++    for (pattern, mut seed) in [11u32, 29, 101].into_iter().enumerate() {
++        let input: Vec<u8> = (0..32*512).flat_map(|_| {
++            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
++            (seed as i32 as f32 * 2.0_f32.powi(-30)).to_le_bytes()
++        }).collect();
++        let choices: Vec<u8> = (0u32..32).flat_map(|i| {
++            let (col, rank) = (i / 8, i % 8);
++            let e = match pattern {
++                0 => i, // disjoint
++                1 => 255 - ((rank + 3*col) % 8), // all shared, rank changes
++                _ => (rank * 5 + col * 15) % 256, // partial and nonadjacent matches
++            };
++            e.to_le_bytes()
++        }).collect();
++        st.upload(&g, &ids, 0, &choices).unwrap();
++        st.upload(&g, &x, 0, &input).unwrap();
++        st.flush(&g).unwrap();
++        for cols in [4, 2, 3] {
++            for gate in [true, false] {
++                let (k, rows, div, stride, part) = if gate {
++                    (2048, 512, 8, gu.gate.stride, "gate")
++                } else {
++                    (512, 2048, 1, down.stride, "down")
++                };
++                let n = 8 * cols * rows;
++                let run = |expert_cols| {
++                    let bt = Batch { slots: 8 * cols, expert_cols, ids: ids.addr, w_stride: stride,
++                        x_stride: k, y_stride: rows, x_div: div, ..Batch::ONE };
++                    let mut r = g.record(true).unwrap();
++                    r.fill(&y, 0, 4 * u64::from(n), 0x7fc00000);
++                    r.barrier();
++                    if gate {
++                        assert!(mv.record_mvr_iq_gu(&mut r, IQ3_S, gu.gate.addr, gu.up.addr,
++                            gu.gate.stride, gu.up.stride, rows, x.addr, y.addr, &bt));
++                    } else {
++                        mv.record_batch(&mut r, IQ3_S, down.addr, k.into(), rows, x.addr, y.addr, &bt);
++                    }
++                    r.barrier_host();
++                    let t = g.run(&r.finish().unwrap()).unwrap().unwrap();
++                    let use_new = expert_cols > 1 && !(mode == "adaptive" && gate && cols == 3);
++                    let expected = if use_new {
++                        format!("iq3_{part}_{}", if mode == "stripe" { "stripe" } else { "pair" })
++                    } else if gate {
++                        "mvr_iq3_s_2048_gu".into()
++                    } else {
++                        "mvr_iq3_s_512_fast".into()
++                    };
++                    assert!(t.each.iter().any(|e| e.0 == expected),
++                        "expected {expected} for {expert_cols} columns, got {:?}", t.each);
++                    let mut bytes = vec![0u8; 4 * n as usize];
++                    g.download(&y, 0, &mut bytes).unwrap();
++                    assert!(bytes.chunks_exact(4).all(|b| f32::from_le_bytes(b.try_into().unwrap()).is_finite()));
++                    bytes
++                };
++                let reference = run(1);
++                let got = run(cols);
++                let bad = reference.chunks_exact(4).zip(got.chunks_exact(4)).filter(|(a,b)| a != b).count();
++                assert_eq!(bad, 0, "{part} {mode} cols={cols} pattern={pattern}");
++                total += n;
++            }
++        }
++    }
++    println!("{mode}: 3 patterns, widths 2/3/4, gate+up and down, {total} floats, 0 mismatches");
++    st.destroy(&g);
++    mv.destroy(&g);
++    for b in [x, y, ids] { g.free(b); }
++    dw.free(&g);
++}
+diff --git a/crates/engine/examples/round_profile.rs b/crates/engine/examples/round_profile.rs
+index 140b4e3..83c1c68 100644
+--- a/crates/engine/examples/round_profile.rs
++++ b/crates/engine/examples/round_profile.rs
+@@ -287,13 +287,37 @@ fn main() {
+             dec.set_expert_log(1).unwrap();
+             let mut distinct = [0f64; 40];
+             let n_log = 16;
++            let mut candidates = [0u64; 2];
++            let mut pairs = [0u64; 2];
++            let mut bytes_saved = [0u64; 2];
++            let iq3: Vec<_> = (0..40).map(|il| {
++                let w = engine::moe::MoeW::from_weights(&dw, &format!("blk.{il}"));
++                use gguf::GgmlType::IQ3_S;
++                [
++                    if w.gate.ty == IQ3_S && w.up.ty == IQ3_S { w.gate.stride + w.up.stride } else { 0 },
++                    if w.down.ty == IQ3_S { w.down.stride } else { 0 },
++                ]
++            }).collect();
+             for _ in 0..n_log {
+                 round(&mut dec, &mut pos, cols);
+-                let d = dec.take_expert_ids().unwrap().distinct();
++                let log = dec.take_expert_ids().unwrap();
++                let d = log.distinct();
+                 for il in 0..40 {
+                     distinct[il] += d[il] as f64 / n_log as f64;
++                    let ids = &log.ids[il * cols * 8..(il + 1) * cols * 8];
++                    let matched: u64 = ids.chunks_exact(16).map(|pair| {
++                        pair[..8].iter().filter(|id| pair[8..].contains(id)).count() as u64
++                    }).sum();
++                    for (part, &stride) in iq3[il].iter().enumerate() {
++                        if stride != 0 {
++                            candidates[part] += (cols * 8) as u64;
++                            pairs[part] += matched;
++                            bytes_saved[part] += matched * stride;
++                        }
++                    }
+                 }
+             }
++            println!("IQ3_S cols={cols} windows={n_log} slots={candidates:?} pairs={pairs:?} logical_bytes_saved={bytes_saved:?}");
+             dec.set_expert_log(0).unwrap();
+             let expert_read: f64 = (0..40)
+                 .map(|il| distinct[il] * expert_bytes[il] as f64)
+diff --git a/crates/engine/src/hc/fused.rs b/crates/engine/src/hc/fused.rs
+index 0956c29..2837877 100644
+--- a/crates/engine/src/hc/fused.rs
++++ b/crates/engine/src/hc/fused.rs
+@@ -2,6 +2,17 @@
+ 
+ use super::*;
+ 
++fn quad_wg(cols: u32) -> Option<u32> {
++    static WG: std::sync::LazyLock<Option<u32>> = std::sync::LazyLock::new(|| {
++        match std::env::var("AMD_ENGINE_HC_QUAD").as_deref() {
++            Ok("8") => Some(128),
++            Ok("16") => Some(256),
++            _ => None,
++        }
++    });
++    if cols > 1 { *WG } else { None }
++}
++
+ /// Push block of `inc/hc_down.glsl`.
+ #[repr(C)]
+ #[derive(Clone, Copy)]
+@@ -177,6 +188,11 @@ impl HcFused {
+         if let Some(i) = ks.iter().position(|e| e.0 == key) {
+             return Ok(i);
+         }
++        if !a && ty == GgmlType::Q8_0 && let Some(wg) = quad_wg(cols) {
++            let pipeline = gpu.kernel("hc_up_q8_quad", kernels::HC_UP_Q8_QUAD, 32, &[wg, cols])?;
++            ks.push((key, pipeline));
++            return Ok(ks.len() - 1);
++        }
+         let (name, spv, k): (&'static str, &[u8], u64) = match (a, ty) {
+             (true, GgmlType::Q8_0) if sh.xp => ("xp_hc_down_q8_0", kernels::XP_HC_DOWN_Q8_0, 512),
+             (true, GgmlType::Q8_0) => ("hc_down_q8_0", kernels::HC_DOWN_Q8_0, 512),
+@@ -337,10 +353,12 @@ impl HcFused {
+             kern,
+             // hc_up_q6_k.comp takes 16 positions per workgroup, inc/hc_up.glsl UP_POS
+             [
+-                2048 / if w.up_ty == GgmlType::Q6_K || (w.up_ty == GgmlType::Q8_0 && self.shape.up_q8_fast) {
+-                    16
+-                } else {
+-                    UP_POS
++                2048 / match w.up_ty {
++                    GgmlType::Q8_0 => quad_wg(cols).map_or(
++                        if self.shape.up_q8_fast { 16 } else { UP_POS }, |wg| wg / 16,
++                    ),
++                    GgmlType::Q6_K => 16,
++                    _ => UP_POS,
+                 },
+                 1,
+                 1,
+diff --git a/crates/engine/src/matvec.rs b/crates/engine/src/matvec.rs
+index 1b4faa9..e0b7456 100644
+--- a/crates/engine/src/matvec.rs
++++ b/crates/engine/src/matvec.rs
+@@ -185,6 +185,15 @@ impl Batch {
+     }
+ }
+ 
++// Experiments on the S5 IQ3_S routed shapes only. Single-column draft and
++// verifier calls deliberately retain the original pipeline in the same cache.
++static IQ3_WINDOW: std::sync::LazyLock<String> =
++    std::sync::LazyLock::new(|| std::env::var("AMD_ENGINE_IQ3_WINDOW").unwrap_or_default());
++
++fn routed_grid(tiles: u32, slots: u32, stripe: bool) -> [u32; 3] {
++    if stripe { [slots, tiles, 1] } else { [tiles, slots, 1] }
++}
++
+ /// Pipeline variant key: (type, lanes per row, workgroup size, unroll, columns, wave size, virtual lanes
+ /// per row or 0); the rows-walking kernels put their rows per workgroup in the third place (`mvd_*`: their
+ /// workgroup size, or 0, in the second; `mvr_*`: their decoder's form in the last).
+@@ -354,9 +363,17 @@ impl MatVec {
+             assert!(bt.expert_cols == 1 || (bt.ids != 0 && bt.slots == 8 * bt.expert_cols));
+             // without the dedup every slot is its own 1-column product
+             let expert_cols = if sh.dedup { bt.expert_cols } else { 1 };
++            let mode = if ty == GgmlType::IQ3_S && k == 512 && rows == 2048 && rpg == 64
++                && form == 3 && bt.expert_cols > 1 && bt.x_div == 1
++            { IQ3_WINDOW.as_str() } else { "" };
++            let (name, spv) = match mode {
++                "adaptive" | "pair" | "down" => ("iq3_down_pair", kernels::IQ3_DOWN_PAIR),
++                "stripe" | "stripe_down" => ("iq3_down_stripe", kernels::IQ3_DOWN_STRIPE),
++                _ => (name, spv),
++            };
+             let key: Variant = (ty, 0, rpg, false, expert_cols, sh.wave, form);
+             let mut ks = self.kernels.borrow_mut();
+-            let idx = match ks.iter().position(|e| e.0 == key) {
++            let idx = match ks.iter().position(|e| e.0 == key && e.1.name == name) {
+                 Some(i) => i,
+                 None => {
+                     let k = r
+@@ -383,7 +400,8 @@ impl MatVec {
+                 y_col: bt.y_col,
+                 lut: self.iq_lut.addr,
+             };
+-            r.dispatch(&ks[idx].1, [rows.div_ceil(rpg), bt.slots, 1], &args);
++            let grid = routed_grid(rows.div_ceil(rpg), bt.slots, name == "iq3_down_stripe");
++            r.dispatch(&ks[idx].1, grid, &args);
+             return;
+         }
+         let rule = sh.rule(ty, k, rows).filter(|_| bt.slots == 1);
+@@ -483,9 +501,19 @@ impl MatVec {
+         let width = if bt.ids != 0 { bt.slots / 8 } else { bt.cols };
+         let wave = self.shapes.wave4.filter(|_| width == 4).unwrap_or(self.shapes.wave);
+         let rpg = self.shapes.mvr_iq_rpg[0];
++        let mode = if ty == GgmlType::IQ3_S && rows == 512 && rpg == 16
++            && bt.ids != 0 && (2..=4).contains(&bt.expert_cols)
++            && bt.slots == 8 * bt.expert_cols && bt.x_div == 8
++        { IQ3_WINDOW.as_str() } else { "" };
++        let (name, spv) = match mode {
++            "adaptive" if width == 3 => (name, spv),
++            "adaptive" | "pair" | "gate" => ("iq3_gate_pair", kernels::IQ3_GATE_PAIR),
++            "stripe" | "stripe_gate" => ("iq3_gate_stripe", kernels::IQ3_GATE_STRIPE),
++            _ => (name, spv),
++        };
+         let key: Variant = (ty, 1, rpg, true, 1, wave, 99);
+         let mut ks = self.kernels.borrow_mut();
+-        let idx = match ks.iter().position(|e| e.0 == key) {
++        let idx = match ks.iter().position(|e| e.0 == key && e.1.name == name) {
+             Some(i) => i,
+             None => {
+                 let k = r.gpu().kernel(name, spv, wave, &[]).expect("mvr_iq_gu pipeline");
+@@ -509,7 +537,8 @@ impl MatVec {
+             y_stride: bt.y_stride,
+             lut: self.iq_lut.addr,
+         };
+-        r.dispatch(&ks[idx].1, [rows.div_ceil(rpg), bt.slots, 1], &args);
++        let grid = routed_grid(rows.div_ceil(rpg), bt.slots, name == "iq3_gate_stripe");
++        r.dispatch(&ks[idx].1, grid, &args);
+         true
+     }
+ 
+diff --git a/kernels/hc_up_q8_quad.comp b/kernels/hc_up_q8_quad.comp
+new file mode 100644
+index 0000000..23dd679
+--- /dev/null
++++ b/kernels/hc_up_q8_quad.comp
+@@ -0,0 +1,93 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++// Four lanes dot a Q8_0 row. After the XOR reduction, each takes one column.
++// Four contiguous quads cover one position: combine via shuffles, not a second LDS round.
++#include "common.glsl"
++#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
++#extension GL_KHR_shader_subgroup_shuffle : require
++#include "wbuf.glsl"
++layout(local_size_x_id = 0) in;
++layout(constant_id = 1) const uint NCOL = 1;
++#define POS (gl_WorkGroupSize.x / 16u)
++layout(push_constant, scalar) uniform P {
++    F32Buf fin;      // f32[264] from part A: lo[256] | inj[4] | scale[4]
++    uint64_t w;      // up rows (8192), K = 256 (Q8_0: 272 B/row = 4 units * 68 B)
++    F32Buf res;      // f32[8192] residual in
++    F32Buf outv;     // f32[2048] or 0
++    F32Buf inj;      // f32[4] inject logits of outv
++    F32Buf gamma;    // f32[8192]
++    uint64_t pad0;
++    F32Buf res_out;  // out f32[8192]
++    F32Buf mixed;    // out f32[2048]
++    F32Buf inj_out;  // out f32[4], or 0 (final mixer)
++    uint row_bytes;
++    uint units;      // 4
++    uint rows_down;  // 256 + n_inj
++    uint pad;
++} p;
++shared vec4 lo[NCOL * 64];
++
++void main() {
++    uint t = gl_LocalInvocationIndex, i0 = gl_WorkGroupID.x * POS;
++    uint R = p.rows_down;
++    // 1. Load lo[NCOL][256] into LDS and copy inj_out on WG 0.
++    [[unroll]] for (uint col = 0u; col < NCOL; col++) {
++        for (uint j = t; j < 256u; j += gl_WorkGroupSize.x)
++            lo[col * 64u + (j >> 2)][j & 3u] = p.fin.v[col * 264u + j];
++        if (gl_WorkGroupID.x == 0u && t < R - 256u && uint64_t(p.inj_out) != 0ul)
++            p.inj_out.v[4u * col + t] = p.fin.v[col * 264u + 256u + t];
++    }
++    uint lane = t & 3u;
++    uint es = (t >> 2) & 3u, ei = i0 + (t >> 4);
++    uint row = es * 2048u + ei;
++    W32 wb = W32(p.w + uint64_t(row) * uint64_t(p.row_bytes) + uint64_t(68u * lane));
++    uint qw[17];
++    [[unroll]] for (uint i = 0u; i < 17u; i++) qw[i] = wb.v[i];
++
++    bool comb = uint64_t(p.outv) != 0ul;
++    uint ecol = min(lane, NCOL - 1u);
++    uint ek = row;
++    float er = p.res.v[8192u * ecol + ek];
++    float eo = (comb ? p.outv : p.res).v[comb ? 2048u * ecol + ei : ek];
++    float einj = (comb ? p.inj : p.res).v[comb ? 4u * ecol + es : ek];
++    float esc = p.fin.v[ecol * 264u + 260u + es];
++    float egm = p.gamma.v[ek];
++
++    barrier();
++
++    // 3. Exact unit_q8_0.glsl dot product across all NCOL columns.
++    float acc[NCOL];
++    [[unroll]] for (uint col = 0u; col < NCOL; col++) acc[col] = 0.0;
++    [[unroll]] for (uint b = 0u; b < 2u; b++) {
++        uint base = 34u * b;
++        float d = unpackHalf2x16(base == 0u ? qw[0] : (qw[8] >> 16)).x;
++        float s[NCOL];
++        [[unroll]] for (uint col = 0u; col < NCOL; col++) s[col] = 0.0;
++        [[unroll]] for (uint g = 0u; g < 8u; g++) {
++            vec4 wv;
++            [[unroll]] for (uint e = 0u; e < 4u; e++) {
++                uint byte = base + 2u + 4u * g + e;
++                wv[e] = float(bitfieldExtract(int(qw[byte >> 2]), int(8u * (byte & 3u)), 8));
++            }
++            uint li = 16u * lane + 8u * b + g;
++            [[unroll]] for (uint col = 0u; col < NCOL; col++) s[col] += dot(wv, lo[col * 64u + li]);
++        }
++        [[unroll]] for (uint col = 0u; col < NCOL; col++) acc[col] += d * s[col];
++    }
++    float gate = 0.0;
++    [[unroll]] for (uint col = 0u; col < NCOL; col++) {
++        float a = acc[col];
++        a += subgroupShuffleXor(a, 2u);
++        a += subgroupShuffleXor(a, 1u);
++        if (lane == col) gate = a;
++    }
++    if (lane < NCOL) {
++        float r = er;
++        if (comb) r += eo * (2.0 * (1.0 / (1.0 + exp(-einj))));
++        p.res_out.v[8192u * ecol + ek] = r;
++        float xn = r * esc * egm;
++        float a = xn * (1.0 / (1.0 + exp(-gate)));
++        float a1 = subgroupShuffleXor(a, 4u), a2 = subgroupShuffleXor(a, 8u), a3 = subgroupShuffleXor(a, 12u);
++        if (es == 0u) p.mixed.v[2048u * ecol + ei] = (((a + a1) + a2) + a3) / 4.0;
++    }
++}
+diff --git a/kernels/inc/iq3_pair.glsl b/kernels/inc/iq3_pair.glsl
+new file mode 100644
+index 0000000..af7a544
+--- /dev/null
++++ b/kernels/inc/iq3_pair.glsl
+@@ -0,0 +1,29 @@
++// Pair columns 0/1 and 2/3. Each router top-8 has unique IDs. Both workgroups
++// find the same match independently and own opposite halves of the row tile.
++// A single or an odd tail keeps the entire tile and never reads a missing slot.
++uint partner(uint slot, uint expert) {
++    uint start = (slot & ~7u) ^ 8u;
++    if (start >= gl_NumWorkGroups.y) return slot;
++    uint hits = 0u;
++    [[unroll]] for (uint j = 0u; j < 8u; j++)
++        hits |= uint(U32Buf(p.ids).v[start + j] == expert) << j;
++    return hits == 0u ? slot : start + uint(findLSB(hits));
++}
++
++// Decode each signed IQ3_S vector only once. Keep the eight dots in exactly
++// the same order as iq_eval_sub32; never reduce across columns.
++vec2 eval_pair(IqRaw r, uint is, vec4 x[8], vec4 y[8]) {
++    float d = unpackHalf2x16(r.d).x;
++    uint sc = (r.sc >> (4u * (is & 3u))) & 15u;
++    float db = d * float(1u + 2u * sc);
++    uint qh = r.qh >> (8u * (is & 1u));
++    uint signs = r.s0 | (r.s1 << 16);
++    uvec4 q = uvec4(r.q0, r.q1, r.q2, r.q3);
++    vec2 acc = vec2(0.0);
++    [[unroll]] for (uint j = 0u; j < 8u; j++) {
++        uint idx = ((q[j >> 1] >> ((j & 1u) * 8u)) & 255u) | ((qh << (8u - j)) & 256u);
++        vec4 v = iq_unpack_signed4_fast(iq_lds[idx], signs >> (4u * j));
++        acc += vec2(dot(v, x[j]), dot(v, y[j]));
++    }
++    return db * acc;
++}
+diff --git a/kernels/inc/mvr_iq_2048_gu.glsl b/kernels/inc/mvr_iq_2048_gu.glsl
+index 80a78d4..7a00978 100644
+--- a/kernels/inc/mvr_iq_2048_gu.glsl
++++ b/kernels/inc/mvr_iq_2048_gu.glsl
+@@ -28,13 +28,21 @@ shared float pwg[ITER_MAX * 8];
+ shared float pwu[ITER_MAX * 8];
+ shared uint iq_lds[IQ_LUT_WORDS];
+ #include "mvr_iq_fast_common.glsl"
++#ifdef IQ3_PAIR
++#include "iq3_pair.glsl"
++shared vec2 gates[16], ups[16]; // 8 rows, each split across two wave32s
++#endif
+ 
+ void main() {
+     uint t = gl_LocalInvocationIndex;
+     W32 lsrc = W32(p.lut + IQ_LUT_OFF);
+     for (uint i = t; i < IQ_LUT_WORDS; i += 256u) iq_lds[i] = lsrc.v[i];
+ 
+-    uint bslot = gl_WorkGroupID.y;
++#ifdef IQ3_STRIPE
++    uint bslot = gl_WorkGroupID.x, tile = gl_WorkGroupID.y, tiles = gl_NumWorkGroups.y;
++#else
++    uint bslot = gl_WorkGroupID.y, tile = gl_WorkGroupID.x, tiles = gl_NumWorkGroups.x;
++#endif
+     uint e = p.ids != 0ul ? U32Buf(p.ids).v[bslot] : bslot;
+     uint sbk = t & 63u, stream = t >> 6, wave = t >> 5;
+     vec4 xr[8];
+@@ -43,12 +51,44 @@ void main() {
+ 
+     barrier();
+ 
+-    uint rpg = (p.rows + gl_NumWorkGroups.x - 1u) / gl_NumWorkGroups.x;
+-    uint r0 = gl_WorkGroupID.x * rpg, rend = min(p.rows, r0 + rpg);
++    uint rpg = (p.rows + tiles - 1u) / tiles;
++    uint r0 = tile * rpg, rend = min(p.rows, r0 + rpg);
+     uint iters = (rpg + 3u) / 4u;
+     uint sb = sbk >> 3, is = sbk & 7u;
+     uint64_t wag = p.w_gate + uint64_t(e) * p.w_gate_stride + uint64_t(IQ_BLK_BYTES * sb);
+     uint64_t wau = p.w_up   + uint64_t(e) * p.w_up_stride   + uint64_t(IQ_BLK_BYTES * sb);
++#ifdef IQ3_PAIR
++    uint other = partner(bslot, e);
++    if (other != bslot) {
++        // 512 rows, RPG=16. XOR masks <32 keep both halves of wave64 independent.
++        uint first = r0 + ((bslot & 8u) != 0u ? 8u : 0u);
++        vec4 yr[8];
++        uint64_t ya = p.x + uint64_t(4u * (other / p.x_div) * p.x_stride);
++        [[unroll]] for (uint j = 0u; j < 8u; j++) yr[j] = XV4(ya).v[8u * sbk + j];
++        for (uint i = 0u; i < 2u; i++) {
++            uint64_t off = uint64_t(first + stream + 4u * i) * uint64_t(p.row_bytes);
++            vec2 g = eval_pair(iq_load_sub32(wag + off, is), is, xr, yr);
++            vec2 u = eval_pair(iq_load_sub32(wau + off, is), is, xr, yr);
++            for (uint o = 16u; o > 0u; o >>= 1u) {
++                g += subgroupShuffleXor(g, o);
++                u += subgroupShuffleXor(u, o);
++            }
++            if ((t & 31u) == 0u) {
++                gates[8u*i + wave] = g;
++                ups[8u*i + wave] = u;
++            }
++        }
++        barrier();
++        if (t < 8u) {
++            vec2 g = gates[2u*t] + gates[2u*t + 1u];
++            vec2 u = ups[2u*t] + ups[2u*t + 1u];
++            vec2 h = g / (1.0 + exp(-g)) * u;
++            F32Buf(p.y).v[bslot * p.y_stride + first + t] = h.x;
++            F32Buf(p.y).v[other * p.y_stride + first + t] = h.y;
++        }
++        return;
++    }
++#endif
+ 
+     for (uint i = 0u; i < iters; i++) {
+         uint row = r0 + stream + 4u * i;
+diff --git a/kernels/inc/mvr_iq_512_fast.glsl b/kernels/inc/mvr_iq_512_fast.glsl
+index 9a23493..050ee34 100644
+--- a/kernels/inc/mvr_iq_512_fast.glsl
++++ b/kernels/inc/mvr_iq_512_fast.glsl
+@@ -26,13 +26,20 @@ layout(push_constant, scalar) uniform P {
+ layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer XV4 { vec4 v[]; };
+ shared uint iq_lds[IQ_LUT_WORDS];
+ #include "mvr_iq_fast_common.glsl"
++#ifdef IQ3_PAIR
++#include "iq3_pair.glsl"
++#endif
+ 
+ void main() {
+     uint t = gl_LocalInvocationIndex;
+     W32 lsrc = W32(p.lut + IQ_LUT_OFF);
+     for (uint i = t; i < IQ_LUT_WORDS; i += 256u) iq_lds[i] = lsrc.v[i];
+ 
+-    uint bslot = gl_WorkGroupID.y;
++#ifdef IQ3_STRIPE
++    uint bslot = gl_WorkGroupID.x, tile = gl_WorkGroupID.y, tiles = gl_NumWorkGroups.y;
++#else
++    uint bslot = gl_WorkGroupID.y, tile = gl_WorkGroupID.x, tiles = gl_NumWorkGroups.x;
++#endif
+     uint e = p.ids != 0ul ? U32Buf(p.ids).v[bslot] : bslot;
+     uint j16 = t & 15u, stream = t >> 4;
+     vec4 xr[8];
+@@ -41,11 +48,32 @@ void main() {
+ 
+     barrier();
+ 
+-    uint rpg = (p.rows + gl_NumWorkGroups.x - 1u) / gl_NumWorkGroups.x;
+-    uint r0 = gl_WorkGroupID.x * rpg, rend = min(p.rows, r0 + rpg);
++    uint rpg = (p.rows + tiles - 1u) / tiles;
++    uint r0 = tile * rpg, rend = min(p.rows, r0 + rpg);
+     uint iters = (rpg + 15u) / 16u;
+     uint sb = j16 >> 3, is = j16 & 7u;
+     uint64_t wa = p.w + uint64_t(e) * p.w_stride + uint64_t(IQ_BLK_BYTES * sb);
++#ifdef IQ3_PAIR
++    uint other = partner(bslot, e);
++    if (other != bslot) {
++        // 2048 output rows, RPG=64. Each half computes two rows per stream.
++        uint first = r0 + ((bslot & 8u) != 0u ? 32u : 0u);
++        uint64_t ya = p.x + uint64_t(4u * other * p.x_stride);
++        vec4 yr[8];
++        [[unroll]] for (uint j = 0u; j < 8u; j++) yr[j] = XV4(ya).v[8u * j16 + j];
++        for (uint i = 0u; i < 2u; i++) {
++            uint row = first + stream + 16u * i;
++            IqRaw raw = iq_load_sub32(wa + uint64_t(row) * uint64_t(p.row_bytes), is);
++            vec2 v = eval_pair(raw, is, xr, yr);
++            for (uint o = 8u; o > 0u; o >>= 1u) v += subgroupShuffleXor(v, o);
++            if (j16 == 0u) {
++                F32Buf(p.y).v[bslot * p.y_stride + row] = v.x;
++                F32Buf(p.y).v[other * p.y_stride + row] = v.y;
++            }
++        }
++        return;
++    }
++#endif
+ 
+     for (uint i0 = 0u; i0 < iters; i0 += 2u) {
+         uint row0 = r0 + stream + 16u * i0;
+diff --git a/kernels/iq3_down_pair.comp b/kernels/iq3_down_pair.comp
+new file mode 100644
+index 0000000..a3d7624
+--- /dev/null
++++ b/kernels/iq3_down_pair.comp
+@@ -0,0 +1,8 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++#define IQ3_PAIR
++#define IQ_KIND 1
++#define IQ_BLK_BYTES 110u
++#define IQ_LUT_OFF IQ3S_GRID_OFFSET
++#define IQ_LUT_WORDS 512u
++#include "mvr_iq_512_fast.glsl"
+diff --git a/kernels/iq3_down_stripe.comp b/kernels/iq3_down_stripe.comp
+new file mode 100644
+index 0000000..61585ca
+--- /dev/null
++++ b/kernels/iq3_down_stripe.comp
+@@ -0,0 +1,8 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++#define IQ3_STRIPE
++#define IQ_KIND 1
++#define IQ_BLK_BYTES 110u
++#define IQ_LUT_OFF IQ3S_GRID_OFFSET
++#define IQ_LUT_WORDS 512u
++#include "mvr_iq_512_fast.glsl"
+diff --git a/kernels/iq3_gate_pair.comp b/kernels/iq3_gate_pair.comp
+new file mode 100644
+index 0000000..c7e1f0d
+--- /dev/null
++++ b/kernels/iq3_gate_pair.comp
+@@ -0,0 +1,8 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++#define IQ3_PAIR
++#define IQ_KIND 1
++#define IQ_BLK_BYTES 110u
++#define IQ_LUT_OFF IQ3S_GRID_OFFSET
++#define IQ_LUT_WORDS 512u
++#include "mvr_iq_2048_gu.glsl"
+diff --git a/kernels/iq3_gate_stripe.comp b/kernels/iq3_gate_stripe.comp
+new file mode 100644
+index 0000000..6dea24f
+--- /dev/null
++++ b/kernels/iq3_gate_stripe.comp
+@@ -0,0 +1,8 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++#define IQ3_STRIPE
++#define IQ_KIND 1
++#define IQ_BLK_BYTES 110u
++#define IQ_LUT_OFF IQ3S_GRID_OFFSET
++#define IQ_LUT_WORDS 512u
++#include "mvr_iq_2048_gu.glsl"
+-- 
+2.53.0
+

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Start the OpenAI-compatible server: Qwen4-35B-A3B SC117 (GSQ-RCO IQ3_XXS, abliterated)
 # on one Radeon RX 7900 XTX, 450 560-token context, KV Q8_0 fully in VRAM, adaptive MTP3.
-# This is the exact configuration we benchmark (setup "S5", 2026-12-12).
+# This is the exact configuration we benchmark (setup "S6", 2026-12-12, embeddings in RAM since 2026-12-22).
 #
 # Every setting can be overridden from the environment, e.g. PORT=8081 CTX=262144 ./run.sh
 set -euo pipefail
@@ -42,6 +42,11 @@ export AMD_ENGINE_MV_DECODE_ONCE="${AMD_ENGINE_MV_DECODE_ONCE:-1}"
 export MVR_IQ_RPG_2048="${MVR_IQ_RPG_2048:-16}"
 export MVR_IQ_RPG_512="${MVR_IQ_RPG_512:-64}"
 export ATTN_SPARSE_AHEAD="${ATTN_SPARSE_AHEAD:-2}"
+
+# S6: share neighbouring expert reads, mix 8 positions per workgroup (+2.1%).
+export AMD_ENGINE_IQ3_WINDOW="${AMD_ENGINE_IQ3_WINDOW:-adaptive}" AMD_ENGINE_HC_QUAD="${AMD_ENGINE_HC_QUAD:-8}"
+# Token embeddings in system RAM: 970 MiB less VRAM, same answers and speed.
+export AMD_ENGINE_EMBED_HOST="${AMD_ENGINE_EMBED_HOST:-1}"
 
 SPEC="${SPEC:-3}"
 if [ -z "${MARGINS+x}" ]; then

@@ -1,0 +1,161 @@
+From 7524b62e329a3ee4d0609de95c9c6e59e9617aac Mon Sep 17 00:00:00 2001
+From: jarojarojaro-jaro <jarojarojaro-jaro@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 13:38:45 +0100
+Subject: [PATCH 20/20] Add AMD_ENGINE_EMBED_HOST=1: token embeddings in host
+ memory
+
+A token reads one 4 KiB row of the table, so it does not need 970 MiB of VRAM. Bit-identical output, same speed.
+---
+ crates/engine/src/weights.rs | 27 ++++++++++++++++-----------
+ crates/engine/tests/load.rs  | 28 ++++++++++++++++++++++++++--
+ 2 files changed, 42 insertions(+), 13 deletions(-)
+
+diff --git a/crates/engine/src/weights.rs b/crates/engine/src/weights.rs
+index 9006dc0..5d1a0ff 100644
+--- a/crates/engine/src/weights.rs
++++ b/crates/engine/src/weights.rs
+@@ -3,7 +3,8 @@
+ //! - Every shard-1 tensor goes to the device in the file's native block format, in file order
+ //!   (which keeps each layer's tensors together), packed into arenas of ≤ 2 GiB, 256-byte aligned.
+ //! - `token_embd.weight` goes to the BAR heap (device memory, read by the MTP draft chain) when that heap
+-//!   has room, else to the device heap.
++//!   has room, else to the device heap; `AMD_ENGINE_EMBED_HOST=1`: to host memory. A token reads one
++//!   4 KiB row of it, so this trades 970 MiB of VRAM for a small PCIe read a token.
+ //! - The PLE n-gram table (shard 2) stays on the host (mmap).
+ //! - [`verify`] hashes every tensor on the GPU and compares with the same hash of the mmapped file.
+ 
+@@ -15,7 +16,7 @@ use std::time::Instant;
+ 
+ /// Tensors that never go to the GPU.
+ pub const HOST_ONLY: &[&str] = &["per_layer_token_embd.weight"];
+-/// Tensors placed in the BAR heap.
++/// Tensors placed in the BAR heap (or, read by row, in host memory).
+ pub const BAR: &[&str] = &["token_embd.weight"];
+ /// BAR bytes that must stay free after the weights for [`load`] to use that heap.
+ const BAR_KEEP: u64 = 64 << 20;
+@@ -50,12 +51,12 @@ impl Plan {
+ }
+ 
+ pub fn plan(model: &Model) -> Plan {
+-    plan_with(model, true)
++    plan_with(model, Heap::Bar)
+ }
+ 
+-/// [`plan`]; with `bar` false the [`BAR`] tensors go to the device heap as well (no kernel or host code
+-/// depends on where a weight lives: the 1 GiB window is shared with the desktop and can be full).
+-pub fn plan_with(model: &Model, bar: bool) -> Plan {
++/// [`plan`] with the [`BAR`] tensors in `rows` (no kernel or host code depends on where a weight lives:
++/// the 1 GiB BAR window is shared with the desktop and can be full).
++pub fn plan_with(model: &Model, rows: Heap) -> Plan {
+     let ts = model.tensors();
+     let mut order: Vec<usize> = (0..ts.len())
+         .filter(|&i| ts[i].shard == 0 && !HOST_ONLY.contains(&ts[i].name.as_str()))
+@@ -63,12 +64,12 @@ pub fn plan_with(model: &Model, bar: bool) -> Plan {
+     order.sort_by_key(|&i| ts[i].offset);
+     let mut arenas: Vec<(Heap, u64)> = Vec::new();
+     let mut placements = Vec::new();
+-    for heap in [Heap::Device, Heap::Bar] {
++    for heap in [Heap::Device, Heap::Bar, Heap::Host] {
+         let mut cur: Option<usize> = None;
+         for &i in &order {
+             let t = &ts[i];
+-            let h = if bar && BAR.contains(&t.name.as_str()) {
+-                Heap::Bar
++            let h = if BAR.contains(&t.name.as_str()) {
++                rows
+             } else {
+                 Heap::Device
+             };
+@@ -137,6 +138,7 @@ impl DeviceWeights {
+ pub struct LoadReport {
+     pub device_bytes: u64,
+     pub bar_bytes: u64,
++    pub host_bytes: u64,
+     pub tensors: usize,
+     pub arenas: usize,
+     /// Wall time of allocation + upload (until the last copy landed).
+@@ -168,16 +170,18 @@ fn read(model: &Model, t: &gguf::TensorInfo, at: u64, out: &mut [u8]) -> Result<
+ }
+ 
+ fn load_planned(gpu: &Gpu, model: &Model, reserve: u64) -> Result<(DeviceWeights, LoadReport)> {
+-    let mut p = plan(model);
++    let host = std::env::var("AMD_ENGINE_EMBED_HOST").is_ok_and(|v| v == "1");
++    let mut p = plan_with(model, if host { Heap::Host } else { Heap::Bar });
+     // The BAR heap also holds the step and prefill input buffers: keep BAR_KEEP free for them, else place
+     // everything in the device heap.
+     if gpu
+         .check_budget(Heap::Bar, p.bytes(Heap::Bar), BAR_KEEP)
+         .is_err()
+     {
+-        p = plan_with(model, false);
++        p = plan_with(model, Heap::Device);
+     }
+     gpu.check_budget(Heap::Device, p.bytes(Heap::Device), reserve)?;
++    gpu.check_budget(Heap::Host, p.bytes(Heap::Host), 0)?;
+     let t0 = Instant::now();
+     let mut arenas = Vec::with_capacity(p.arenas.len());
+     for &(heap, size) in &p.arenas {
+@@ -225,6 +229,7 @@ fn load_planned(gpu: &Gpu, model: &Model, reserve: u64) -> Result<(DeviceWeights
+     let report = LoadReport {
+         device_bytes: p.bytes(Heap::Device),
+         bar_bytes: p.bytes(Heap::Bar),
++        host_bytes: p.bytes(Heap::Host),
+         tensors: tensors.len(),
+         arenas: arenas.len(),
+         upload_s: t0.elapsed().as_secs_f64(),
+diff --git a/crates/engine/tests/load.rs b/crates/engine/tests/load.rs
+index 986a7fc..4cc67c3 100644
+--- a/crates/engine/tests/load.rs
++++ b/crates/engine/tests/load.rs
+@@ -1,7 +1,7 @@
+ //! Weight placement (CPU) and the full upload + verification on the GPU (ignored by default:
+ //! `cargo test -p engine --release --test load -- --ignored --nocapture`).
+ 
+-use engine::weights::{load, plan, verify};
++use engine::weights::{load, plan, plan_with, verify};
+ use gguf::Model;
+ use gpu::{ARENA_MAX, Gpu, Heap, gib};
+ 
+@@ -62,6 +62,30 @@ fn placement_plan() {
+     assert!(placed - file < 1 << 20, "alignment waste too large");
+ }
+ 
++/// Moving the embedding rows changes their heap and nothing else.
++#[test]
++fn embedding_heap() {
++    if gguf::locate::model().is_none() {
++        return eprintln!("model absent, skipped");
++    }
++    let m = model();
++    let total = |p: &engine::weights::Plan| p.placements.iter().map(|x| x.bytes).sum::<u64>();
++    let base = plan(&m);
++    for heap in [Heap::Device, Heap::Bar, Heap::Host] {
++        let p = plan_with(&m, heap);
++        assert_eq!(
++            (p.placements.len(), total(&p)),
++            (base.placements.len(), total(&base))
++        );
++        for pl in &p.placements {
++            let embd = m.tensors()[pl.tensor].name == "token_embd.weight";
++            assert_eq!(pl.heap, if embd { heap } else { Heap::Device });
++            assert_eq!(p.arenas[pl.arena].0, pl.heap);
++            assert!(pl.offset + pl.bytes <= p.arenas[pl.arena].1);
++        }
++    }
++}
++
+ #[test]
+ #[ignore = "needs the GPU"]
+ fn upload_and_verify_all() {
+@@ -75,7 +99,7 @@ fn upload_and_verify_all() {
+         gib(r.device_bytes),
+         gib(r.bar_bytes),
+         r.upload_s,
+-        (r.device_bytes + r.bar_bytes) as f64 / r.upload_s / 1e9
++        (r.device_bytes + r.bar_bytes + r.host_bytes) as f64 / r.upload_s / 1e9
+     );
+     let b = g.budget(Heap::Device).unwrap();
+     println!(
+-- 
+2.53.0
+

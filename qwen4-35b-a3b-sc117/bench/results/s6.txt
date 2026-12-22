@@ -1,0 +1,59 @@
+verified 911 tensors, 14.461 GiB: GPU hash 0.067 s (232 GB/s), CPU hash 1.01 s, mismatches []
+DONE verify_sc117_kernels: failures=0
+SUMMARY SC117 GPU vs CPU FP32 Oracle (16 pos): mean_kl=2.476e-10 max_kl=6.981e-10 max_rel_l2=1.769e-5 same_top=16/16
+LOAD k380a1 (embed-host0): 5.03s (lazy=True), ctx=450560, VRAM base 26 MiB -> after load 20895 MiB, power_sysfs=/sys/class/drm/card0/device/hwmon/hwmon2/power1_average
+SHORT k380a1 T=0.0 code: 129.3 t/s (tok=300, chunks=103, ttft=225ms, srv 128.3 t/s, pwr=121W) md5=7dbdc43b66c669f2185189dff6c0e16d
+SHORT k380a1 T=0.0 tech: 171.9 t/s (tok=300, chunks=116, ttft=204ms, srv 170.5 t/s, pwr=162W) md5=77f8d3051b7a812cb7c42505645b58d1
+SHORT k380a1 T=0.0 pl: 144.2 t/s (tok=300, chunks=204, ttft=108ms, srv 144.1 t/s, pwr=172W) md5=73c9a7846c282cc8fdb805bb651cf31d
+SHORT k380a1 T=0.0 json: 279.9 t/s (tok=300, chunks=90, ttft=127ms, srv 277.5 t/s, pwr=198W) md5=dfcfd4742c4e909d4febfaa6ed332e76
+SHORT k380a1 T=0.0 median: 158.1 (srv 157.3) t/s, ttft=166ms, pwr=156W (0.99J/t, 1.01t/s/W)
+SHORT k380a1 T=0.7 code: 275.8 t/s (tok=300, chunks=99, ttft=107ms, srv 273.9 t/s, pwr=204W) md5=94f6e316187c61e75960c35ed8dd4224
+SHORT k380a1 T=0.7 tech: 245.2 t/s (tok=300, chunks=114, ttft=106ms, srv 243.8 t/s, pwr=214W) md5=0b0f6b77ee81a11545b177a21e972cd3
+SHORT k380a1 T=0.7 pl: 179.5 t/s (tok=300, chunks=205, ttft=77ms, srv 179.2 t/s, pwr=207W) md5=9d25016deaf097cc2da70f2b054d2393
+SHORT k380a1 T=0.7 json: 311.4 t/s (tok=300, chunks=85, ttft=112ms, srv 308.8 t/s, pwr=211W) md5=f70324cbf0ace1cb4f447122c6026887
+SHORT k380a1 T=0.7 median: 260.5 (srv 258.8) t/s, ttft=107ms, pwr=209W (0.80J/t, 1.25t/s/W)
+LONG128K k380a1: prompt_tok=127999 comp_tok=128 wall=30.86s ttft=30362ms prefill=4215.8 (srv 4223.7) t/s decode=254.4 (srv 251.5) t/s pwr=204W (0.80J/t, 1.24t/s/W) md5=a8f7d416203fc841c39ac3a8363ab8b3
+EDIT k380a1: prompt_tok=1420 comp_tok=512 wall=1.78s ttft=346ms prefill=4099.1 (srv 4254.6) t/s decode=355.9 (srv 353.8) t/s pwr=216W (0.61J/t, 1.65t/s/W) md5=f6a821cb8b4295df59e4a13cc61fcc8a
+QBENCH k380a1 | embed-host0 | 450560 | TTFT s/8K/32K/128K 166ms/-/-/30.36s | PF 8K/32K/128K - / - / 4215.8 (srv 4223.7) t/s | DEC T0/T07/128K 158.1 (srv 157.3) / 260.5 (srv 258.8) / 254.4 (srv 251.5) t/s | EDIT 355.9 (srv 353.8) t/s | PWR s/128K 178W (0.84J/t, 1.20t/s/W) / 204W (0.80J/t, 1.24t/s/W) | VRAM 20899 MiB (20.41 GiB) | md5 4/4 PASS
+LOAD k380x1 (embed-host1): 5.34s (lazy=True), ctx=450560, VRAM base 26 MiB -> after load 19925 MiB, power_sysfs=/sys/class/drm/card0/device/hwmon/hwmon2/power1_average
+SHORT k380x1 T=0.0 code: 269.7 t/s (tok=300, chunks=103, ttft=150ms, srv 267.3 t/s, pwr=202W) md5=7dbdc43b66c669f2185189dff6c0e16d
+SHORT k380x1 T=0.0 tech: 251.7 t/s (tok=300, chunks=116, ttft=106ms, srv 250.1 t/s, pwr=210W) md5=77f8d3051b7a812cb7c42505645b58d1
+SHORT k380x1 T=0.0 pl: 177.4 t/s (tok=300, chunks=204, ttft=77ms, srv 177.1 t/s, pwr=207W) md5=73c9a7846c282cc8fdb805bb651cf31d
+SHORT k380x1 T=0.0 json: 300.6 t/s (tok=300, chunks=90, ttft=112ms, srv 298.2 t/s, pwr=214W) md5=dfcfd4742c4e909d4febfaa6ed332e76
+SHORT k380x1 T=0.0 median: 260.7 (srv 258.7) t/s, ttft=109ms, pwr=208W (0.80J/t, 1.25t/s/W)
+SHORT k380x1 T=0.7 code: 283.9 t/s (tok=300, chunks=99, ttft=107ms, srv 281.8 t/s, pwr=209W) md5=94f6e316187c61e75960c35ed8dd4224
+SHORT k380x1 T=0.7 tech: 245.2 t/s (tok=300, chunks=114, ttft=106ms, srv 243.8 t/s, pwr=211W) md5=0b0f6b77ee81a11545b177a21e972cd3
+SHORT k380x1 T=0.7 pl: 179.3 t/s (tok=300, chunks=205, ttft=77ms, srv 179.0 t/s, pwr=206W) md5=9d25016deaf097cc2da70f2b054d2393
+SHORT k380x1 T=0.7 json: 311.5 t/s (tok=300, chunks=85, ttft=112ms, srv 308.9 t/s, pwr=209W) md5=f70324cbf0ace1cb4f447122c6026887
+SHORT k380x1 T=0.7 median: 264.6 (srv 262.8) t/s, ttft=107ms, pwr=208W (0.79J/t, 1.27t/s/W)
+LONG128K k380x1: prompt_tok=127999 comp_tok=128 wall=30.79s ttft=30288ms prefill=4226.1 (srv 4233.9) t/s decode=254.2 (srv 251.3) t/s pwr=211W (0.83J/t, 1.21t/s/W) md5=a8f7d416203fc841c39ac3a8363ab8b3
+EDIT k380x1: prompt_tok=1420 comp_tok=512 wall=1.78s ttft=345ms prefill=4115.1 (srv 4271.6) t/s decode=356.4 (srv 354.2) t/s pwr=214W (0.60J/t, 1.67t/s/W) md5=f6a821cb8b4295df59e4a13cc61fcc8a
+QBENCH k380x1 | embed-host1 | 450560 | TTFT s/8K/32K/128K 109ms/-/-/30.29s | PF 8K/32K/128K - / - / 4226.1 (srv 4233.9) t/s | DEC T0/T07/128K 260.7 (srv 258.7) / 264.6 (srv 262.8) / 254.2 (srv 251.3) t/s | EDIT 356.4 (srv 354.2) t/s | PWR s/128K 208W (0.80J/t, 1.25t/s/W) / 211W (0.83J/t, 1.21t/s/W) | VRAM 19929 MiB (19.46 GiB) | md5 4/4 PASS
+LOAD k380x2 (embed-host1): 5.36s (lazy=True), ctx=450560, VRAM base 26 MiB -> after load 19925 MiB, power_sysfs=/sys/class/drm/card0/device/hwmon/hwmon2/power1_average
+SHORT k380x2 T=0.0 code: 269.6 t/s (tok=300, chunks=103, ttft=149ms, srv 267.3 t/s, pwr=201W) md5=7dbdc43b66c669f2185189dff6c0e16d
+SHORT k380x2 T=0.0 tech: 251.8 t/s (tok=300, chunks=116, ttft=106ms, srv 250.3 t/s, pwr=206W) md5=77f8d3051b7a812cb7c42505645b58d1
+SHORT k380x2 T=0.0 pl: 177.3 t/s (tok=300, chunks=204, ttft=77ms, srv 177.0 t/s, pwr=208W) md5=73c9a7846c282cc8fdb805bb651cf31d
+SHORT k380x2 T=0.0 json: 300.6 t/s (tok=300, chunks=90, ttft=112ms, srv 298.2 t/s, pwr=210W) md5=dfcfd4742c4e909d4febfaa6ed332e76
+SHORT k380x2 T=0.0 median: 260.7 (srv 258.8) t/s, ttft=109ms, pwr=206W (0.79J/t, 1.27t/s/W)
+SHORT k380x2 T=0.7 code: 284.4 t/s (tok=300, chunks=99, ttft=107ms, srv 282.3 t/s, pwr=212W) md5=94f6e316187c61e75960c35ed8dd4224
+SHORT k380x2 T=0.7 tech: 245.2 t/s (tok=300, chunks=114, ttft=106ms, srv 243.8 t/s, pwr=210W) md5=0b0f6b77ee81a11545b177a21e972cd3
+SHORT k380x2 T=0.7 pl: 179.4 t/s (tok=300, chunks=205, ttft=77ms, srv 179.1 t/s, pwr=207W) md5=9d25016deaf097cc2da70f2b054d2393
+SHORT k380x2 T=0.7 json: 311.8 t/s (tok=300, chunks=85, ttft=112ms, srv 309.3 t/s, pwr=208W) md5=f70324cbf0ace1cb4f447122c6026887
+SHORT k380x2 T=0.7 median: 264.8 (srv 263.1) t/s, ttft=107ms, pwr=209W (0.79J/t, 1.27t/s/W)
+LONG128K k380x2: prompt_tok=127999 comp_tok=128 wall=30.79s ttft=30289ms prefill=4225.9 (srv 4233.8) t/s decode=254.4 (srv 251.8) t/s pwr=215W (0.84J/t, 1.19t/s/W) md5=a8f7d416203fc841c39ac3a8363ab8b3
+EDIT k380x2: prompt_tok=1420 comp_tok=512 wall=1.78s ttft=347ms prefill=4097.9 (srv 4251.2) t/s decode=357.1 (srv 354.9) t/s pwr=218W (0.61J/t, 1.64t/s/W) md5=f6a821cb8b4295df59e4a13cc61fcc8a
+QBENCH k380x2 | embed-host1 | 450560 | TTFT s/8K/32K/128K 109ms/-/-/30.29s | PF 8K/32K/128K - / - / 4225.9 (srv 4233.8) t/s | DEC T0/T07/128K 260.7 (srv 258.8) / 264.8 (srv 263.1) / 254.4 (srv 251.8) t/s | EDIT 357.1 (srv 354.9) t/s | PWR s/128K 208W (0.80J/t, 1.26t/s/W) / 215W (0.84J/t, 1.19t/s/W) | VRAM 19929 MiB (19.46 GiB) | md5 4/4 PASS
+LOAD k380a2 (embed-host0): 5.33s (lazy=True), ctx=450560, VRAM base 26 MiB -> after load 20895 MiB, power_sysfs=/sys/class/drm/card0/device/hwmon/hwmon2/power1_average
+SHORT k380a2 T=0.0 code: 270.1 t/s (tok=300, chunks=103, ttft=149ms, srv 267.7 t/s, pwr=204W) md5=7dbdc43b66c669f2185189dff6c0e16d
+SHORT k380a2 T=0.0 tech: 251.6 t/s (tok=300, chunks=116, ttft=107ms, srv 250.0 t/s, pwr=209W) md5=77f8d3051b7a812cb7c42505645b58d1
+SHORT k380a2 T=0.0 pl: 177.5 t/s (tok=300, chunks=204, ttft=77ms, srv 177.2 t/s, pwr=207W) md5=73c9a7846c282cc8fdb805bb651cf31d
+SHORT k380a2 T=0.0 json: 300.5 t/s (tok=300, chunks=90, ttft=112ms, srv 298.1 t/s, pwr=207W) md5=dfcfd4742c4e909d4febfaa6ed332e76
+SHORT k380a2 T=0.0 median: 260.8 (srv 258.9) t/s, ttft=109ms, pwr=207W (0.79J/t, 1.26t/s/W)
+SHORT k380a2 T=0.7 code: 284.3 t/s (tok=300, chunks=99, ttft=107ms, srv 282.2 t/s, pwr=211W) md5=94f6e316187c61e75960c35ed8dd4224
+SHORT k380a2 T=0.7 tech: 244.9 t/s (tok=300, chunks=114, ttft=106ms, srv 243.5 t/s, pwr=210W) md5=0b0f6b77ee81a11545b177a21e972cd3
+SHORT k380a2 T=0.7 pl: 179.1 t/s (tok=300, chunks=205, ttft=77ms, srv 178.8 t/s, pwr=209W) md5=9d25016deaf097cc2da70f2b054d2393
+SHORT k380a2 T=0.7 json: 311.0 t/s (tok=300, chunks=85, ttft=112ms, srv 308.5 t/s, pwr=208W) md5=f70324cbf0ace1cb4f447122c6026887
+SHORT k380a2 T=0.7 median: 264.6 (srv 262.9) t/s, ttft=107ms, pwr=209W (0.79J/t, 1.26t/s/W)
+LONG128K k380a2: prompt_tok=127999 comp_tok=128 wall=30.84s ttft=30344ms prefill=4218.3 (srv 4224.1) t/s decode=254.3 (srv 251.5) t/s pwr=214W (0.84J/t, 1.19t/s/W) md5=a8f7d416203fc841c39ac3a8363ab8b3
+EDIT k380a2: prompt_tok=1420 comp_tok=512 wall=1.78s ttft=346ms prefill=4098.5 (srv 4252.9) t/s decode=356.2 (srv 354.1) t/s pwr=216W (0.61J/t, 1.65t/s/W) md5=f6a821cb8b4295df59e4a13cc61fcc8a
+QBENCH k380a2 | embed-host0 | 450560 | TTFT s/8K/32K/128K 109ms/-/-/30.34s | PF 8K/32K/128K - / - / 4218.3 (srv 4224.1) t/s | DEC T0/T07/128K 260.8 (srv 258.9) / 264.6 (srv 262.9) / 254.3 (srv 251.5) t/s | EDIT 356.2 (srv 354.1) t/s | PWR s/128K 208W (0.80J/t, 1.25t/s/W) / 214W (0.84J/t, 1.19t/s/W) | VRAM 20899 MiB (20.41 GiB) | md5 4/4 PASS

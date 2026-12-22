@@ -5,7 +5,7 @@ One stock **RX 7900 XTX · 24 GB · Linux**. Pick a model below. Each folder inc
 ## [Qwen4 35B-A3B · SC117](qwen4-35b-a3b-sc117/)
 
 Vulkan / RADV · GSQ-RCO IQ3_XXS · adaptive MTP · 450,560-token window.
-The published S5 recipe measured **254.7 tok/s** across four short prompts (median, greedy) and **231.7 tok/s** at 440K depth.
+**259.2 tok/s** across four short prompts (median, greedy) and **234.5 tok/s** at 440K depth. The full window now fits in 19.5 GiB of VRAM.
 
 [Build and run Qwen4](qwen4-35b-a3b-sc117/README.md) · [Raw results](qwen4-35b-a3b-sc117/results/)
 
