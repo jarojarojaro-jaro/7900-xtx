@@ -1,12 +1,12 @@
 # Qwen4 35B-A3B SC117 with DFlash2 on one RX 7900 XTX
 
-| Average tok/s | Our old HIP setup | [MTP](../README.md) | This setup |
+| Average tok/s | HIP, 11 Dec | [MTP](../README.md) | This setup |
 |---|---:|---:|---:|
 | **Code** | 155 | 300 | **386** |
 | **English prose** | 114 | 215 | **234** |
 | **Reading a 32.8K-token prompt** | 1,911 | **4,215** | 3,984 |
 
-22 December 2026, T=0, one user. Code is seven tasks (Python, Rust, Java, JSON and a file edit), prose is three, up to 400 tokens each, server-side rates weighted by tokens. The old setup is our tuned llama.cpp build from 11 December: ROCm / HIP, MTP drafts, Q4_0 KV, one run. All three use the same SC117 model file and a 450,560-token window. The MTP prefill run had 2K of the 32.8K tokens cached.
+22 December 2026, T=0, one user. Code is seven tasks (Python, Rust, Java, JSON and a file edit), prose is three, up to 400 tokens each, server-side rates weighted by tokens. The HIP column is our tuned llama.cpp build with MTP drafts and Q4_0 KV, one run. All three use the same SC117 model file and a 450,560-token window. The MTP prefill run had 2K of the 32.8K tokens cached.
 
 **The fast lane for code.** Same weights, same 450,560-token window and same Q8_0 KV cache as our [MTP setup](../README.md), but with the DFlash2 drafter and our sampling patch: **+20 to 23%** overall and **+29 to 35%** on code, JSON and edits.
 

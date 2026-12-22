@@ -19,6 +19,7 @@ h2{font-size:37px;font-weight:760;font-stretch:108%;letter-spacing:-.015em}
 .top{display:flex;justify-content:space-between;align-items:baseline}
 .name{font-size:26px;font-weight:700}.name small{font-size:18.5px;font-weight:450;color:#9a968f;margin-left:12px}
 .gain{font:700 29px Mono;font-stretch:88%;letter-spacing:-.04em;color:#ffc15a}
+.gain.down{color:#8e8a83}
 .bar{display:flex;align-items:center;margin-top:8px}
 .bar b{height:16px;border-radius:8px;background:#5b636e;flex:none}
 .bar span{font:500 18px Mono;color:#a3abb5;margin-left:14px;white-space:nowrap}
@@ -27,21 +28,21 @@ h2{font-size:37px;font-weight:760;font-stretch:108%;letter-spacing:-.015em}
 .bar.now em{font:500 16px Mono;color:#9a968f;letter-spacing:0;margin-left:8px}
 footer{display:flex;justify-content:space-between;font-size:18.5px;color:#9a968f}footer b{color:#edeae3;font-weight:650}
 </style>
-<header><h1>Two big models.<br>One RX 7900 XTX.</h1><div class="key"><span><i style="background:#5b636e"></i>our old setup</span><span><i style="background:linear-gradient(90deg,#e2401c,#ff7a1a,#ffc15a)"></i>now</span></div></header>
+<header><h1>Two big models.<br>One RX 7900 XTX.</h1><div class="key"><span><i style="background:#5b636e"></i>before</span><span><i style="background:linear-gradient(90deg,#e2401c,#ff7a1a,#ffc15a)"></i>now</span></div></header>
 <main></main>
 <footer><span><b>Same models, same stock 24 GB card.</b> Average tokens per second, one user, 22 Dec 2026.</span><span>Built on Citri by <b>@kazuho</b>, tuned by <b>enigmalabz</b></span></footer>
 <script>
 const DATA=[
  {model:'Qwen4 35B',sub:'450K context, under 20 GB of VRAM',rows:[
-  ['Code','guesses ahead and keeps what fits',154.5,386.3],
-  ['Prose','writes twice as fast',113.8,234.4],
-  ['Prefill','reads a long prompt in half the time',1911,3984]]},
+  ['Code','file edits +62%, JSON +49%',299.9,386.3],
+  ['Prose','a bit quicker at everyday text',215.3,234.4],
+  ['Prefill','still around 4,000',4215,3984]]},
  {model:'Muse Glimmer 1.5 30B',sub:'500K context, fits in 24 GB of VRAM',rows:[
   ['Code','now guesses up to 15 tokens ahead',114.2,189.6],
   ['Prose','new engine made for this card',63.1,93.4],
   ['Prefill','no longer scans empty context',758.2,1105.9]]}];
 const f=n=>Math.round(n).toLocaleString('en-US'), W=455;
 document.querySelector('main').innerHTML=DATA.map(m=>`<section><h2>${m.model}</h2><div class="sub">${m.sub}</div><div class="rows">${m.rows.map(([n,d,a,b])=>
- `<div><div class="top"><div class="name">${n}<small>${d}</small></div><div class="gain">+${Math.round((b/a-1)*100)}%</div></div>
- <div class="bar"><b style="width:${W*a/b}px"></b><span>${f(a)}</span></div><div class="bar now"><b style="width:${W}px"></b><span>${f(b)}<em>tok/s</em></span></div></div>`).join('')}</div></section>`).join('');
+ `<div><div class="top"><div class="name">${n}<small>${d}</small></div><div class="gain${b<a?' down':''}">${b<a?'−':'+'}${Math.abs(Math.round((b/a-1)*100))}%</div></div>
+ <div class="bar"><b style="width:${W*a/Math.max(a,b)}px"></b><span>${f(a)}</span></div><div class="bar now"><b style="width:${W*b/Math.max(a,b)}px"></b><span>${f(b)}<em>tok/s</em></span></div></div>`).join('')}</div></section>`).join('');
 </script></html>
