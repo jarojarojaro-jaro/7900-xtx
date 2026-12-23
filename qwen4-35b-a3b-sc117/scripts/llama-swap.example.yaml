@@ -4,7 +4,7 @@
 models:
   "qwen4-sc117":
     name: "Qwen4 35B-A3B SC117 Uncensored (RX 7900 XTX)"
-    cmd: env PORT=${PORT} HOST=127.0.0.1 /path/to/7900-xtx/qwen4-35b-a3b-sc117/scripts/run.sh
+    cmd: env PORT=${PORT} HOST=127.0.0.1 /path/to/enigma-labz/qwen4-35b-a3b-sc117/scripts/run.sh
     proxy: http://127.0.0.1:${PORT}
     checkEndpoint: /health
     ttl: 0

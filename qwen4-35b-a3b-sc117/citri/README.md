@@ -10,7 +10,7 @@
 
 **The fast lane for code.** Same weights, same 450,560-token window and same Q8_0 KV cache as our [MTP setup](../README.md), but with the DFlash2 drafter and our sampling patch: **+20 to 23%** overall and **+29 to 35%** on code, JSON and edits.
 
-**Custom inference setup by enigmalabz, built on [Citri](https://github.com/kazuho/citri-qwen4-rx7900xtx) by Kazuho Oku**, who wrote the Vulkan engine and its DFlash2 decoding (MIT).
+**Custom inference setup by Enigma LABZ, built on [Citri](https://github.com/kazuho/citri-qwen4-rx7900xtx) by Kazuho Oku**, who wrote the Vulkan engine and its DFlash2 decoding (MIT).
 
 | Decode, tok/s, MTP → DFlash2 | T=0 | T=0.7 | T=1.0 |
 |---|---:|---:|---:|
@@ -53,8 +53,8 @@ You need everything from the [main setup](../README.md#setup-step-by-step) excep
 
 ```bash
 sudo apt install git cmake build-essential curl patch xz-utils ruby ruby-dev rake libvulkan-dev mesa-vulkan-drivers vulkan-tools glslc spirv-tools
-git clone https://github.com/jarojarojaro-jaro/7900-xtx.git
-cd 7900-xtx/qwen4-35b-a3b-sc117
+git clone https://github.com/jarojarojaro-jaro/enigma-labz.git
+cd enigma-labz/qwen4-35b-a3b-sc117
 MODELS=$HOME/models/qwen4 ./scripts/download-model.sh    # skip if you already run the MTP setup
 cd citri
 bash build.sh

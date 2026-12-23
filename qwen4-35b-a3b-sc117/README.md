@@ -73,8 +73,8 @@ Without sudo, download the `.deb` files from the PPA and run `scripts/mesa-users
 ### 3. Build the engine (CPU only)
 
 ```bash
-git clone https://github.com/jarojarojaro-jaro/7900-xtx
-cd 7900-xtx/qwen4-35b-a3b-sc117
+git clone https://github.com/jarojarojaro-jaro/enigma-labz
+cd enigma-labz/qwen4-35b-a3b-sc117
 ENGINE_DIR=$HOME/src/amd-xtx-qwen4 ./scripts/build-engine.sh
 ```
 

@@ -9,7 +9,7 @@
 
 500,000-token window, one stock 24 GB card, DFlash2 drafting. 23 December 2026, T=0, low reasoning, one user. Code is seven tasks (Python, Rust, Java, JSON and a file edit), prose is three. Up to 800 tokens per answer, reasoning included, server-side rates weighted by tokens. One run per engine. Raw results: [now](citri/common-test.jsonl), [HIP and the 119K row](citri/speed.jsonl)
 
-**Custom inference setup by enigmalabz, built on [Citri](https://github.com/kazuho/citri-museglimmer15-rx7900xtx) by Kazuho Oku**, who wrote the Vulkan engine and its DFlash2 decoding (MIT). Both setups use the same [Unsloth UD-Q4_K_XL and DFlash2 Q4_K_M files](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/tree/2f2d818a542e31d00203291df69713c8fbbf11bf). **The KV formats differ**: Citri keeps 16-bit KV in 39 sliding layers and 4-bit KV in 13 full-attention layers, so the answers differ too. If you require Q8_0 KV, keep [HIP](#hip-with-q8_0-kv).
+**Custom inference setup by Enigma LABZ, built on [Citri](https://github.com/kazuho/citri-museglimmer15-rx7900xtx) by Kazuho Oku**, who wrote the Vulkan engine and its DFlash2 decoding (MIT). Both setups use the same [Unsloth UD-Q4_K_XL and DFlash2 Q4_K_M files](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/tree/2f2d818a542e31d00203291df69713c8fbbf11bf). **The KV formats differ**: Citri keeps 16-bit KV in 39 sliding layers and 4-bit KV in 13 full-attention layers, so the answers differ too. If you require Q8_0 KV, keep [HIP](#hip-with-q8_0-kv).
 
 ## What we changed
 
@@ -33,8 +33,8 @@ Tested with Mesa RADV 26.2.8 and Ruby 3.2. Use a recent RADV driver, Vulkan 1.3,
 ```bash
 sudo apt install git cmake build-essential curl python3 util-linux patch xz-utils ruby ruby-dev rake libvulkan-dev mesa-vulkan-drivers vulkan-tools glslc spirv-tools
 vulkaninfo --summary
-git clone https://github.com/jarojarojaro-jaro/7900-xtx.git
-cd 7900-xtx/muse-glimmer-1.5-30b
+git clone https://github.com/jarojarojaro-jaro/enigma-labz.git
+cd enigma-labz/muse-glimmer-1.5-30b
 bash build.sh
 bash download.sh
 bash run.sh

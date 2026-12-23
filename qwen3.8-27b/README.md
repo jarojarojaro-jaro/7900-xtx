@@ -1,6 +1,6 @@
 # Qwen3.8 27B on a single Radeon RX 7900 XTX
 
-**Custom inference infrastructure by enigmalabz, built on [llama.cpp](https://github.com/ggml-org/llama.cpp).** ROCm / HIP, 4-bit KV, the model's own MTP drafter, the full native **262,144-token** window on one stock 24 GB card.
+**Custom inference infrastructure by Enigma LABZ, built on [llama.cpp](https://github.com/ggml-org/llama.cpp).** ROCm / HIP, 4-bit KV, the model's own MTP drafter, the full native **262,144-token** window on one stock 24 GB card.
 
 | | Unsloth UD-Q4_K_XL (default) | OrcaRouter Uncensored Q4_K_M |
 |---|---:|---:|
@@ -31,8 +31,8 @@ You need Linux, access to `/dev/kfd` and `/dev/dri/render*`, about 17 GB for one
 
 ```bash
 sudo apt install git cmake build-essential curl python3 util-linux libssl-dev
-git clone https://github.com/jarojarojaro-jaro/7900-xtx.git
-cd 7900-xtx/qwen3.8-27b
+git clone https://github.com/jarojarojaro-jaro/enigma-labz.git
+cd enigma-labz/qwen3.8-27b
 export ROCM_PATH=/opt/rocm/core-10.0   # /opt/rocm on other installations
 "$ROCM_PATH/bin/rocminfo" | grep gfx1100
 bash build.sh

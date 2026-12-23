@@ -1,6 +1,6 @@
 # Inkling 2 Mini on a single Radeon RX 7900 XTX
 
-**Custom inference infrastructure by enigmalabz, built on [Project Maya](https://github.com/mw00/project-maya).** ROCm / HIP, AtomicChat's uncensored AD-Q4_K, 4-bit KV, the DSpark drafter and a **696,969-token** window on one stock 24 GB card.
+**Custom inference infrastructure by Enigma LABZ, built on [Project Maya](https://github.com/mw00/project-maya).** ROCm / HIP, AtomicChat's uncensored AD-Q4_K, 4-bit KV, the DSpark drafter and a **696,969-token** window on one stock 24 GB card.
 
 | | Result |
 |---|---:|
@@ -19,8 +19,8 @@ You need Linux, access to `/dev/kfd` and `/dev/dri/render*`, about 18 GB for the
 
 ```bash
 sudo apt install git cmake build-essential curl python3 python3-venv util-linux
-git clone https://github.com/jarojarojaro-jaro/7900-xtx.git
-cd 7900-xtx/inkling-2-mini
+git clone https://github.com/jarojarojaro-jaro/enigma-labz.git
+cd enigma-labz/inkling-2-mini
 export ROCM_PATH=/opt/rocm/core-10.0   # /opt/rocm on other installations
 "$ROCM_PATH/bin/rocminfo" | grep gfx1100
 bash build.sh

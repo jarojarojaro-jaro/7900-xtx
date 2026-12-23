@@ -1,4 +1,4 @@
-# Radeon RX 7900 XTX: fast local LLM setups
+# Enigma LABZ: fast local LLM setups for the Radeon RX 7900 XTX
 
 Our best setup for each model on one stock **RX 7900 XTX · 24 GB · Linux**. No overclock, no power tuning. Each folder has the build, the weight download, the launcher and the raw measurements.
 
@@ -22,6 +22,6 @@ Our best setup for each model on one stock **RX 7900 XTX · 24 GB · Linux**. No
 
 Run one at a time, and set the context limit in your client too. [What made them faster](OPTIMIZATIONS.md).
 
-Custom inference setups by **enigmalabz**, built on [Citri](https://github.com/kazuho/citri) by Kazuho Oku (Qwen4, Glimmer), [llama.cpp](https://github.com/ggml-org/llama.cpp) (Qwen3.8) and [Project Maya](https://github.com/mw00/project-maya) (Inkling).
+Custom inference setups by **Enigma LABZ**, built on [Citri](https://github.com/kazuho/citri) by Kazuho Oku (Qwen4, Glimmer), [llama.cpp](https://github.com/ggml-org/llama.cpp) (Qwen3.8) and [Project Maya](https://github.com/mw00/project-maya) (Inkling).
 
 Scripts and patches: MIT. Models and engines keep their own licenses (see each folder).
