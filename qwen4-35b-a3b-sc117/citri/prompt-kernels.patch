@@ -1,0 +1,851 @@
+diff --git a/ext/citri/engine/qwen4/rx7900xtx/shaders.mk b/ext/citri/engine/qwen4/rx7900xtx/shaders.mk
+index ba033ca..d56c933 100644
+--- a/ext/citri/engine/qwen4/rx7900xtx/shaders.mk
++++ b/ext/citri/engine/qwen4/rx7900xtx/shaders.mk
+@@ -245,7 +245,7 @@ WORKSPACE_SHADERS = $(SELECT_STAGES) attention_tile attention_tile_prompt attent
+     qwen4_norm_prepare qwen4_combine_norm qwen4_projection_prompt qwen4_panel1_prompt qwen4_panel2_prompt qwen4_panel4_prompt \
+     qwen4_delta_prompt qwen4_delta_wave qwen4_router8_prompt qwen4_segment_prompt qwen4_router_prompt qwen4_transpose_input \
+     qwen4_half_planes_prompt qwen4_pool_prompt qwen4_scores_prompt qwen4_scores_short qwen4_scores_matrix qwen4_cutoff_prompt qwen4_sparse_qk \
+-    qwen4_sparse_value qwen4_sparse_end qwen4_sparse_matrix qwen4_sparse_gated qwen4_sparse_matrix_end qwen4_mixer_down qwen4_recurrent_pack qwen4_dense_wmma qwen4_backbone_wmma qwen4_hc_wmma qwen4_small_wmma qwen4_routed_wmma $(VERIFY_FFN) qwen4_ffn_input qwen4_ffn_gate qwen4_ffn_down qwen4_norm_decode qwen4_norm_scalar qwen4_delta_scalar \
++    qwen4_sparse_value qwen4_sparse_end qwen4_sparse_matrix qwen4_sparse_gated qwen4_sparse_matrix_end qwen4_mixer_down qwen4_recurrent_pack qwen4_dense_wmma qwen4_backbone_wmma qwen4_hc_wmma qwen4_small_wmma qwen4_half_wmma qwen4_ffn_wmma qwen4_conv_prompt qwen4_ple_prompt qwen4_ple_commit qwen4_expert_sum qwen4_pack_q8 qwen4_combine qwen4_delta_coefficients qwen4_down_wmma qwen4_mixer_low qwen4_half128_wmma qwen4_delta_rows qwen4_routed_wmma $(VERIFY_FFN) qwen4_ffn_input qwen4_ffn_gate qwen4_ffn_down qwen4_norm_decode qwen4_norm_scalar qwen4_delta_scalar \
+     qwen4_verify_delta qwen4_delta_commit qwen4_attention_prompt qwen4_verify_partial qwen4_verify4 qwen4_verify2 qwen4_expert_prompt qwen4_expert_tile4 qwen4_expert_tile16 \
+     qwen4_mix_q8 qwen4_cutoff qwen4_iq4_matrix_prompt qwen4_q8_matrix_prompt qwen4_routed16_prompt qwen4_projection32_prompt
+ all: $(addprefix build/workspace/,$(addsuffix .spv,$(WORKSPACE_SHADERS)))
+@@ -284,6 +284,41 @@ all: build/qwen4_small_wmma.spv
+ build/qwen4_small_wmma.spv: shaders/qwen4_dense_wmma.comp shaders/qwen4_matrix_half.glsl shaders/private_words.glsl | build
+ 	glslc --target-env=vulkan1.3 -DSMALL_TILE -O $< -o $@
+ 
++all: build/qwen4_half128_wmma.spv
++build/qwen4_half128_wmma.spv: shaders/qwen4_dense_wmma.comp shaders/private_words.glsl | build
++	glslc --target-env=vulkan1.3 -DHALF_WEIGHTS -O $< -o $@
++
++all: build/qwen4_half_wmma.spv build/qwen4_ffn_wmma.spv
++
++build/qwen4_half_wmma.spv: shaders/qwen4_dense_wmma.comp shaders/private_words.glsl | build
++	glslc --target-env=vulkan1.3 -DSMALL_TILE -DHALF_WEIGHTS -O $< -o $@
++
++build/qwen4_ffn_wmma.spv: shaders/qwen4_dense_wmma.comp shaders/qwen4_matrix_half.glsl shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
++	glslc --target-env=vulkan1.3 -DSMALL_TILE -DFUSE_FFN -O $< -o $@
++
++all: build/qwen4_down_wmma.spv build/qwen4_mixer_low.spv
++build/qwen4_down_wmma.spv: shaders/qwen4_dense_wmma.comp shaders/qwen4_matrix_half.glsl shaders/private_words.glsl | build
++	glslc --target-env=vulkan1.3 -DSMALL_TILE -DSTREAM_TILES -O $< -o $@
++build/qwen4_mixer_low.spv: shaders/qwen4_mixer_low.comp | build
++	glslc --target-env=vulkan1.3 -O $< -o $@
++
++all: build/qwen4_expert_sum.spv build/qwen4_pack_q8.spv build/qwen4_combine.spv build/qwen4_delta_coefficients.spv
++build/qwen4_delta_coefficients.spv: shaders/wave_sum64.glsl
++build/qwen4_expert_sum.spv build/qwen4_pack_q8.spv build/qwen4_combine.spv build/qwen4_delta_coefficients.spv: build/%.spv: shaders/%.comp | build
++	glslc --target-env=vulkan1.3 -O $< -o $@
++
++all: build/qwen4_conv_prompt.spv build/qwen4_ple_prompt.spv build/qwen4_ple_commit.spv
++
++build/qwen4_conv_prompt.spv: CONV_FLAGS = -DDILATION=1
++build/qwen4_ple_prompt.spv: CONV_FLAGS = -DDILATION=3
++build/qwen4_ple_commit.spv: CONV_FLAGS = -DDILATION=3 -DCOMMIT
++build/qwen4_conv_prompt.spv build/qwen4_ple_prompt.spv build/qwen4_ple_commit.spv: shaders/qwen4_conv_prompt.comp | build
++	glslc --target-env=vulkan1.3 $(CONV_FLAGS) -O $< -o $@
++
++all: build/qwen4_delta_rows.spv
++build/qwen4_delta_rows.spv: shaders/qwen4_delta_rows.comp | build
++	glslc --target-env=vulkan1.3 -O $< -o $@
++
+ all: build/qwen4_loop.spv
+ build/qwen4_loop.spv: shaders/qwen4_loop.comp | build
+ 	glslc --target-env=vulkan1.3 -O $< -o $@
+diff --git a/lib/citri/engine/qwen4/rx7900xtx/graph.rb b/lib/citri/engine/qwen4/rx7900xtx/graph.rb
+index cede65a..72949ec 100644
+--- a/lib/citri/engine/qwen4/rx7900xtx/graph.rb
++++ b/lib/citri/engine/qwen4/rx7900xtx/graph.rb
+@@ -111,7 +111,7 @@ class Citri::Engine::Qwen4::RX7900XTX
+             code = binaries[k] ||= File.binread(shader_path(k))
+             status = if formats
+                        Compute.public_send(variant_loader(k),ctx,code,code.bytesize,2,formats.pack('L2'))
+-                     elsif %w[prompt_attention qwen4_delta_wave qwen4_scores_matrix qwen4_small_wmma qwen4_hc_wmma qwen4_dense_wmma qwen4_sparse_matrix qwen4_sparse_gated qwen4_iq4_matrix_prompt qwen4_q8_matrix_prompt].include?(k)
++                     elsif %w[prompt_attention qwen4_delta_wave qwen4_delta_rows qwen4_scores_matrix qwen4_small_wmma qwen4_hc_wmma qwen4_dense_wmma qwen4_half_wmma qwen4_half128_wmma qwen4_down_wmma qwen4_sparse_matrix qwen4_sparse_gated qwen4_iq4_matrix_prompt qwen4_q8_matrix_prompt].include?(k)
+                        Compute.add_matrix_kernel(ctx, code, code.bytesize, 0)
+                      else
+                        Compute.add_kernel(ctx, code, code.bytesize)
+diff --git a/lib/citri/engine/qwen4/rx7900xtx/graph_prefill.rb b/lib/citri/engine/qwen4/rx7900xtx/graph_prefill.rb
+index 212490c..c3803ef 100644
+--- a/lib/citri/engine/qwen4/rx7900xtx/graph_prefill.rb
++++ b/lib/citri/engine/qwen4/rx7900xtx/graph_prefill.rb
+@@ -53,12 +53,17 @@ class Citri::Engine::Qwen4::RX7900XTX
+       # Fused sequences (short tails, verification rows) order their operands
+       # differently from the generic ops, which placement also has to respect.
+       @placement_schedules << ["prompt #{@batch}#{' verify' if @saving_prefix}", sequence] unless sequence.equal?(@dispatches)
+-      ops = sequence.each
+       prepare_prompt_workspace
+       @words = (@words + 15) & ~15
+       @prompt_base = @words
+       @prompt_params = String.new(encoding: Encoding::BINARY)
+       @prompt_dispatches = []
++      schedule_operations(sequence)
++      reserve(@prompt_params.bytesize / 4)
++    end
++
++    def schedule_operations(sequence)
++      ops = sequence.each
+       loop do
+         kernel, groups, args = ops.next
+         if kernel == :direct
+@@ -73,7 +78,7 @@ class Citri::Engine::Qwen4::RX7900XTX
+           convolve[0] = 19
+           stride = @strides.fetch(args[1])
+           convolve[6] = stride
+-          prompt_op(0, groups, convolve, 0, @batch)
++          schedule_convolution(groups, convolve)
+           commit = [20,args[1],args[3],args[5],@position,@batch,stride]
+           @prompt_dispatches << [0, commit.pack('L*').ljust(64, "\0"), groups, 1]
+         elsif kernel.zero? && args[0] == 2 && args[10] == 128 && (@batch >= 64 || @capacity >= 1024)
+@@ -84,9 +89,10 @@ class Citri::Engine::Qwen4::RX7900XTX
+           prompt_op(kernel, groups, args, 0, @batch)
+         end
+       end
+-      reserve(@prompt_params.bytesize / 4)
+     end
+ 
++    def schedule_convolution(groups, args) = prompt_op(0, groups, args, 0, @batch)
++
+     def schedule_prompt_attention(groups, args, heads, merge)
+       # Matrix attention consumes complete groups of 16 prompt rows. Verification
+       # reuses the same arena for shorter windows through the tiled attention path.
+diff --git a/lib/citri/engine/qwen4/rx7900xtx/qwen4.rb b/lib/citri/engine/qwen4/rx7900xtx/qwen4.rb
+index 2507dd4..2fb7862 100644
+--- a/lib/citri/engine/qwen4/rx7900xtx/qwen4.rb
++++ b/lib/citri/engine/qwen4/rx7900xtx/qwen4.rb
+@@ -42,6 +42,7 @@ class Citri::Engine::Qwen4::RX7900XTX
+       @combined_norm = {}
+       @prefill_mix = {}
+       @mixer_down_q8 = {}
++      @mixer_products = {}
+       @mixer_low = {}
+       @recurrent_pack = {}
+       @recurrent_gated = {}
+@@ -171,7 +172,7 @@ class Citri::Engine::Qwen4::RX7900XTX
+     end
+ 
+     def variant_loader(shader)
+-      return :add_wave32_variant if %w[qwen4_backbone_wmma qwen4_routed_wmma tile_matvec qwen4_ffn_verify_input qwen4_ffn_reuse_gate qwen4_ffn_verify_down qwen4_ffn_gate qwen4_ffn_down qwen4_ffn_gate_grouped qwen4_ffn_down_grouped qwen4_ffn_gate_rows4 qwen4_ffn_gate_expert_major qwen4_ffn_gate_stream qwen4_expert_fused qwen4_expert_serial qwen4_expert_gate qwen4_expert_down qwen4_expert_down_packed qwen4_control_gate qwen4_control_down].include?(shader)
++      return :add_wave32_variant if %w[qwen4_backbone_wmma qwen4_ffn_wmma qwen4_routed_wmma tile_matvec qwen4_ffn_verify_input qwen4_ffn_reuse_gate qwen4_ffn_verify_down qwen4_ffn_gate qwen4_ffn_down qwen4_ffn_gate_grouped qwen4_ffn_down_grouped qwen4_ffn_gate_rows4 qwen4_ffn_gate_expert_major qwen4_ffn_gate_stream qwen4_expert_fused qwen4_expert_serial qwen4_expert_gate qwen4_expert_down qwen4_expert_down_packed qwen4_control_gate qwen4_control_down].include?(shader)
+       super
+     end
+ 
+@@ -182,8 +183,9 @@ class Citri::Engine::Qwen4::RX7900XTX
+         return args + pack
+       end
+       if kernel >= KERNELS.size && (dest = @mixer_down_q8[args[2]] || @routed_quant[args[2]])
+-        return args + [dest]
++        return args + [dest,@mixer_products[args[2]] || 0]
+       end
++      return args + [@mixer_products[args[1]]] if kernel.zero? && args.first == 21 && @mixer_products.key?(args[1])
+       if kernel.zero? && args.first==36 && (combined=@combined_norm[args[2]])
+         return args + combined + @stream_prepares.fetch(args[2])[1,3]
+       end
+@@ -274,13 +276,21 @@ class Citri::Engine::Qwen4::RX7900XTX
+     def schedule_delta(args, groups)
+       vh = groups / 128
+       coefficients = @delta_coefficients
+-      prepared = args.dup
+-      prepared[0], prepared[7] = 33, coefficients
+-      prompt_op(0, vh, prepared, 0, @batch)
++      if @batch >= 64
++        params = [args[1],args[2],args[3],args[4],args[5],coefficients,@strides.fetch(args[1]),@strides.fetch(args[3]),args[11],vh,args[12]]
++        @prompt_dispatches << [prompt_kernel('qwen4_delta_coefficients'),params.pack('L*').ljust(64,"\0"),args[11],@batch]
++      else
++        prepared = args.dup
++        prepared[0], prepared[7] = 33, coefficients
++        prompt_op(0, vh, prepared, 0, @batch)
++      end
+       if @batch >= 32
+         params = [args[1],coefficients,args[6],args[7],args[11],vh,@batch,@position]
+-        shader = @batch >= 128 ? 'qwen4_delta_wave' : 'qwen4_delta_prompt'
+-        @prompt_dispatches << [prompt_kernel(shader),params.pack('L*').ljust(64,"\0"),groups/2,1]
++        if @batch >= 128
++          @prompt_dispatches << [prompt_kernel('qwen4_delta_rows'),params.pack('L*').ljust(64,"\0"),groups/8,1]
++          return
++        end
++        @prompt_dispatches << [prompt_kernel('qwen4_delta_prompt'),params.pack('L*').ljust(64,"\0"),groups/2,1]
+         return
+       end
+       update = args.dup
+@@ -292,6 +302,18 @@ class Citri::Engine::Qwen4::RX7900XTX
+       # Independent prompt positions already occupy many waves; the additional
+       # cross-workgroup histogram pays off only for single-token decode.
+       return if kernel.zero? && [35,39,40].include?(args.first)
++      if kernel.zero? && args.first == 26 && @half_routed.key?(args[1])
++        raise 'unexpected expert sum' unless args[5] == 2048 && args[6] == 8
++        @prompt_dispatches << [prompt_kernel('qwen4_expert_sum'),args[1,7].pack('L*').ljust(64,"\0"),args[5]/128,count]
++        return
++      end
++      if kernel.zero? && args.first == 28 && count >= 64
++        _, hidden, gated, x, filter, history, y, width = args
++        params = [x,filter,history,y,width,@strides.fetch(x),@position,@batch,hidden,gated,@strides.fetch(y)].pack('L*').ljust(64,"\0")
++        @prompt_dispatches << [prompt_kernel('qwen4_ple_prompt'),params,(width+127)/128,@batch/16]
++        @prompt_dispatches << [prompt_kernel('qwen4_ple_commit'),params,(width+127)/128,1]
++        return
++      end
+       return if kernel==2 && first.zero? && count>=512 && @routed_quant.key?(args[0])
+       if first.zero? && count>=64
+         if kernel.zero? && args.first.zero? && (pack = @recurrent_pack[args[3]])
+@@ -307,6 +329,12 @@ class Citri::Engine::Qwen4::RX7900XTX
+         return if kernel.zero? && args.first == 21 && @mixer_down_q8.key?(args[1])
+         return if kernel == 2 && @mixer_low.key?(args[0])
+       end
++      if kernel.zero? && args.first == 21 && first.zero? && count == @batch && (products = split_mixer(args[1]))
++        params = [products,@mixer_down_q8.fetch(args[1])].pack('L*').ljust(64,"\0")
++        @prompt_dispatches << [prompt_kernel('qwen4_mixer_low'),params,1,count]
++        return
++      end
++      return if kernel == 2 && first.zero? && count == @batch && @mixer_low.key?(args[0]) && split_mixer(@mixer_down_q8.key(args[5]))
+       if kernel.zero? && first.zero? && count>=64
+         return if args.first==23 && @prefill_combine.key?(args[4])
+         if args.first==36 && (combined=@combined_norm[args[2]])
+@@ -337,6 +365,16 @@ class Citri::Engine::Qwen4::RX7900XTX
+           return
+         end
+         return if kernel == 2 && @stream_prepares.key?(args[7])
++        if kernel == 2 && args.values_at(1,2,3,4,6,7).all?(&:zero?) && (groups % 8).zero?
++          params = [args[0],args[5],@strides.fetch(args[0]),@strides.fetch(args[5])].pack('L*').ljust(64,"\0")
++          @prompt_dispatches << [prompt_kernel('qwen4_pack_q8'),params,groups/8,count]
++          return
++        end
++        if kernel.zero? && args.first == 23 && args[5] == 2048 && args[6] == 4
++          params = [*args[1,4],@strides.fetch(args[3])].pack('L*').ljust(64,"\0")
++          @prompt_dispatches << [prompt_kernel('qwen4_combine'),params,4,count]
++          return
++        end
+       end
+       if kernel.zero? && args.first == 25 && count >= 32 && count % 8 == 0 && first.zero?
+         params = [*args[1,4],groups]
+@@ -589,9 +627,104 @@ class Citri::Engine::Qwen4::RX7900XTX
+     # 2048 rows (by 19% at 128, 3.6% at 1024, 0.9% at 2048) and ties at 4096,
+     # so the prompt batch keeps the tiles and every tail uses it.
+     def packed_mixer_width?(width)
+-      width.between?(128, 2048) && (width % 128).zero?
++      !@windowed && width.between?(128, 2048) && (width % 128).zero?
++    end
++
++    # The stream mixer moves eight times as much memory per token as any other
++    # stage, and a whole prompt batch of it exceeds the last-level cache. Each
++    # mixer therefore runs in windows of rows, so that every stage finds the
++    # output of the one before it in the cache. The arithmetic is the same.
++    MIXER_WINDOW = 1024
++
++    def schedule_operations(ops)
++      @half_routed = {}
++      return super unless @shared_scratch && @batch >= 2*MIXER_WINDOW
++      @temporaries = @temporary.keys
++      @operands = ops.map { |kernel,_,args| temporary_operands(kernel,args).filter_map { |word| temporary_owner(word) }.uniq }
++      # Whatever a mixer shares with other operations must stay apart from the
++      # rows it reuses until its last window.
++      sequence, at = [], 0
++      mixer_ranges(ops).each do |range|
++        super(ops[at...range.first])
++        schedule_windows(MIXER_WINDOW,range) { super(ops[range]) }
++        shared = @operands[range].flatten.uniq - local_temporaries(range)
++        pin = [0,nil,[255,*[0]*15,*shared]]
++        sequence.concat(ops[at...range.first],[pin],ops[range],[pin])
++        at = range.last+1
++      end
++      super(ops[at..])
++      @placement_schedules << ["prompt #{@batch} windows",sequence+ops[at..]]
++    end
++
++    # Combination, norm, low-rank gates, mix and Q8 packing of each mixer.
++    def mixer_ranges(ops)
++      ops.each_index.select { |i| ops[i][0] == 0 && ops[i][2][0] == 22 && @prefill_mix.key?(ops[i][2][2]) }.map do |i|
++        first = i
++        first -= 1 until ops[first][0] == 0 && ops[first][2][0] == 36
++        first -= 1 if @combined_norm.key?(ops[first][2][2])
++        last = ops[i+1] && ops[i+1][0] == 2 && ops[i+1][2][0] == ops[i][2][3] ? i+1 : i
++        first..last
++      end
++    end
++
++    def temporary_owner(word)
++      return unless word >= TEMP_BASE && word < @next_temporary
++      @temporaries[(@temporaries.bsearch_index { |addr| addr > word } || @temporaries.size)-1]
++    end
++
++    # Temporaries that only the operations in this range use.
++    def local_temporaries(range)
++      outside = (@operands[0...range.first] + @operands[range.last+1..]).flatten
++      @operands[range].flatten.uniq - outside - [@input,@output,@ple_input,@tap,*pinned_temporaries]
++    end
++
++    # Emits the block's dispatches for ROWS rows and repeats them for each
++    # window of the batch. Local temporaries keep one window of rows.
++    def schedule_windows(rows, range)
++      total, saved = @batch, @prompt_dispatches
++      local = local_temporaries(range)
++      local.each { |addr| @temporary[addr] = [@temporary[addr],@strides.fetch(addr)*rows].min }
++      @batch, @prompt_dispatches, @windowed = rows, [], true
++      yield
++      emitted, @batch, @prompt_dispatches, @windowed = @prompt_dispatches, total, saved, false
++      kernels = @prompt_kernels.invert
++      fixed = local.to_h { |addr| [addr,true] }.merge(@partial_slots)
++      move = lambda do |words, row|
++        words.map do |word|
++          addr = temporary_owner(word)
++          addr && !fixed.key?(addr) ? word+row*@strides.fetch(addr) : word
++        end
++      end
++      (0...total).step(rows) do |row|
++        emitted.each do |op|
++          op = op.dup
++          words = op[1].unpack('L*')
++          if row.zero?
++          elsif kernels[op[0]]&.first&.end_with?('_strided')
++            # These read their operands and strides from two parameter rows.
++            params = @prompt_params.byteslice((words[0]*16-@prompt_base)*4,128).unpack('L*')
++            words[0] = (@prompt_base+@prompt_params.bytesize/4)/16
++            @prompt_params << (move.call(params.first(16),row)+params.last(16)).pack('L*')
++          else
++            words = move.call(words,row)
++          end
++          op[1] = words.pack('L*')
++          @prompt_dispatches << op
++        end
++      end
+     end
+ 
++    # Both causal convolutions read their batch directly instead of token by
++    # token. args: x, filter, history, output, width, row stride.
++    def schedule_convolution(_groups, args)
++      params = [*args[1,6],@position,@batch,0,0,@strides.fetch(args[4])].pack('L*').ljust(64,"\0")
++      @prompt_dispatches << [prompt_kernel('qwen4_conv_prompt'),params,(args[5]+127)/128,@batch/16]
++    end
++
++    # A window alone has too few tiles for all the CUs, so there the mixer's
++    # down projection is split by stream.
++    def split_mixer(down) = @windowed ? @mixer_products[down] : nil
++
+     def schedule_projection(kernel, groups, args)
+       if @short_kernels.key?(kernel)
+         grid = groups.is_a?(Array) ? groups : [groups,@batch]
+@@ -622,7 +755,13 @@ class Citri::Engine::Qwen4::RX7900XTX
+         # The hyperconnection has 256 low-rank channels and four injection gates.
+         if (@batch%64).zero? && first==TILES.fetch('Q8_0').first &&
+            second.zero? && args[3]==8192 && args[9]==260
+-          @prompt_dispatches << [prompt_kernel('qwen4_small_wmma'),args.pack('L16'),4,@batch/64]
++          if (products = split_mixer(args[2]))
++            split = args.dup
++            split[2] = products
++            @prompt_dispatches << [prompt_kernel('qwen4_down_wmma'),split.pack('L16'),16,@batch/64]
++          else
++            @prompt_dispatches << [prompt_kernel('qwen4_small_wmma'),args.pack('L16'),4,@batch/64]
++          end
+           tail = args.dup
+           tail[10] = 256
+           @prompt_dispatches << [prompt_kernel('qwen4_projection_prompt',[first,second]),tail.pack('L16'),1,@batch/16]
+@@ -640,6 +779,11 @@ class Citri::Engine::Qwen4::RX7900XTX
+           return
+         end
+         if @batch >= 64 && first == HALF_PLANES && second.zero?
++          if (@batch % 64).zero? && (args[9] % 64).zero?
++            tile,shader = (@batch % 128).zero? && (args[9] % 128).zero? ? [128,'qwen4_half128_wmma'] : [64,'qwen4_half_wmma']
++            @prompt_dispatches << [prompt_kernel(shader),args.pack('L16'),args[9]/tile,@batch/tile]
++            return
++          end
+           transpose = prompt_kernel('qwen4_transpose_input')
+           address = [args[0]].pack('L').ljust(64,"\0")
+           grid = @batch*args[3]/1024
+@@ -658,6 +802,12 @@ class Citri::Engine::Qwen4::RX7900XTX
+             return
+           end
+         end
++        # The shared expert's gate and up matrices.
++        if (@batch % 64).zero? && first == TILES.fetch('Q8_0').first && second == first &&
++           args[3] == 2048 && (args[9] % 32).zero? && args[6].zero?
++          @prompt_dispatches << [prompt_kernel('qwen4_ffn_wmma',[first,second]),args.pack('L16'),args[9]/32,@batch/64]
++          return
++        end
+         if @batch >= 64 && (first & 255) >= 32 && (second.zero? || second >= 32) && args[9] >= 512
+           panel = case args[3]
+                   when 256 then [1,2,32] if (first & 1024) != 0
+@@ -702,6 +852,7 @@ class Citri::Engine::Qwen4::RX7900XTX
+           args[15] = @expert_order
+           if @matrix_expert_formats.include?(first & 255) && (second.zero? || @routed_quant.key?(args[2]))
+             args[6] = @routed_quant.fetch(args[2]) unless second.zero?
++            @half_routed[args[2]] = true if second.zero?
+             projection = prompt_kernel('qwen4_routed_wmma',[first,second])
+             @prompt_dispatches << [projection,args.pack('L16'),args[9]/64,segments]
+             return
+@@ -850,6 +1001,7 @@ class Citri::Engine::Qwen4::RX7900XTX
+           if tensor.type == 'Q8_0' && tensor.dims == [8192,260]
+             @mixer_down_q8[down] = low_q
+             @mixer_low[low] = true
++            @mixer_products[down] = alloc(1024) if @batch >= 1024
+           end
+         end
+         # SiLU of the low-rank channels, Q8 packing, the up projection and
+@@ -1050,7 +1202,7 @@ class Citri::Engine::Qwen4::RX7900XTX
+       Weights.row_size(tensor) * tensor.dims[1] / 4
+     end
+ 
+-    def expert_projection(name, x, ids, used, up: nil, per_slot: false)
++    def expert_projection(name, x, ids, used, up: nil, per_slot: false, stored: @batch)
+       offset, t = weight("#{name}.weight")
+       cols, rows, count = t.dims
+       raise 'invalid expert matrix' unless count == meta('expert_count')
+@@ -1070,7 +1222,7 @@ class Citri::Engine::Qwen4::RX7900XTX
+         dest
+       end
+       kernel, groups = projection_layout(cols, rows, fmt|256, up_fmt)
+-      y = alloc(rows*used)
++      y = alloc(rows*used,rows:stored)
+       record(kernel, [groups,used], x, qx, y, cols, offset, other, 0, 0, @table_offset,
+              rows, ids, expert_stride(t), up_stride, per_slot ? 1 : 0, used)
+       y
+@@ -1081,15 +1233,16 @@ class Citri::Engine::Qwen4::RX7900XTX
+       ids, routing = alloc(used), alloc(used)
+       logits = router_projection('ffn_gate_inp', x)
+       record(0, 1, 8, logits, ids, routing, meta('expert_count'), used)
+-      hidden = expert_projection('ffn_gate_exps', x, ids, used, up: 'ffn_up_exps')
+-      routed = expert_projection('ffn_down_exps', hidden, ids, used, per_slot: true)
+-      if @batch>=512 && @emb==2048 && used==8 && meta('expert_count')==256
+-        gate = @model.tensors.fetch("blk.#{@layer}.ffn_gate_exps.weight")
+-        up = @model.tensors.fetch("blk.#{@layer}.ffn_up_exps.weight")
+-        if gate.dims.first(2)==[2048,512] && gate.type==up.type && @matrix_expert_formats.include?(TILES[gate.type]&.first)
+-          @routed_quant[hidden] = @quantized.fetch(hidden)
+-        end
+-      end
++      gate, up, down = %w[gate up down].map { |part| @model.tensors.fetch("blk.#{@layer}.ffn_#{part}_exps.weight") }
++      matrix = ->(tensor) { @matrix_expert_formats.include?(TILES[tensor.type]&.first) }
++      # From 512 rows, qwen4_routed_wmma packs the hidden vectors to Q8 as it
++      # writes them and stores its outputs in binary16. Only shorter schedules
++      # keep FP32 rows of either.
++      packed = @batch>=1024 && @emb==2048 && used==8 && meta('expert_count')==256 &&
++               gate.dims.first(2)==[2048,512] && gate.type==up.type && matrix.call(gate)
++      hidden = expert_projection('ffn_gate_exps', x, ids, used, up: 'ffn_up_exps', stored: packed ? 256 : @batch)
++      routed = expert_projection('ffn_down_exps', hidden, ids, used, per_slot: true, stored: packed && matrix.call(down) ? @batch/2 : @batch)
++      @routed_quant[hidden] = @quantized.fetch(hidden) if packed
+       shared_hidden = fused_projection(x, weight('ffn_gate_shexp.weight'), second: weight('ffn_up_shexp.weight'))
+       shared = matrix('ffn_down_shexp', shared_hidden)
+       coefficient = router_projection('ffn_gate_inp_shexp', x)
+diff --git a/shaders/qwen4_combine.comp b/shaders/qwen4_combine.comp
+new file mode 100644
+index 0000000..1835026
+--- /dev/null
++++ b/shaders/qwen4_combine.comp
+@@ -0,0 +1,15 @@
++#version 460
++#extension GL_EXT_control_flow_attributes : require
++// The gated residual combination (op 23) of the last layer in a graph group,
++// one stream per workgroup. The other layers use qwen4_combine_norm.
++layout(local_size_x=64) in;
++layout(binding=0,std430) buffer Arena { uint w[]; };
++layout(push_constant) uniform Params { uint x,branch,inject,result,inject_stride; } p;
++void main() {
++    uint token=gl_WorkGroupID.y,stream=gl_WorkGroupID.x,first=(token*4+stream)*2048;
++    float gate=2.0/(1.0+exp(-uintBitsToFloat(w[p.inject+token*p.inject_stride+stream])*0.25));
++    [[unroll]] for(uint j=0;j<32;j++) {
++        uint i=gl_LocalInvocationIndex+j*64;
++        w[p.result+first+i]=floatBitsToUint(uintBitsToFloat(w[p.x+first+i])+gate*uintBitsToFloat(w[p.branch+token*2048+i]));
++    }
++}
+diff --git a/shaders/qwen4_conv_prompt.comp b/shaders/qwen4_conv_prompt.comp
+new file mode 100644
+index 0000000..14520d8
+--- /dev/null
++++ b/shaders/qwen4_conv_prompt.comp
+@@ -0,0 +1,53 @@
++#version 460
++#extension GL_EXT_control_flow_attributes : require
++// Causal convolutions of a prompt batch. Each invocation produces 16
++// consecutive tokens of one channel and reads every shared sample once.
++// DILATION 1: the recurrent mixers (op 19). DILATION 3: the n-gram memory
++// (op 28), which adds its gated value and the hidden state.
++#define TOKENS 16
++#define HISTORY (3*DILATION)
++layout(local_size_x=128) in;
++layout(binding=0,std430) buffer Arena { uint w[]; };
++layout(push_constant) uniform Params { uint x,filter_weights,history,outvec,width,stride,position,rows,hidden,gated,out_stride; } p;
++float readf(uint at) { return uintBitsToFloat(w[at]); }
++
++#ifdef COMMIT
++// The last samples of the batch's distinct positions become the history.
++void main() {
++    uint idx=gl_GlobalInvocationID.x;
++    if(idx>=p.width) return;
++    uint count=w[p.position+p.rows-1]-w[p.position]+1,hist=p.history+idx*HISTORY;
++    for(uint i=0;i<HISTORY;i++) {
++        uint t=count+i;
++        w[hist+i]=t<HISTORY ? w[hist+t] : w[p.x+(t-HISTORY)*p.stride+idx];
++    }
++}
++#else
++void main() {
++    uint idx=gl_GlobalInvocationID.x,first=gl_WorkGroupID.y*TOKENS;
++    if(idx>=p.width) return;
++    vec4 f;
++#if DILATION==1
++    [[unroll]] for(uint i=0;i<4;i++) f[i]=readf(p.filter_weights+idx*4+i);
++#else
++    f=vec4(unpackHalf2x16(w[p.filter_weights+2*idx]),unpackHalf2x16(w[p.filter_weights+2*idx+1]));
++#endif
++    float x[TOKENS+HISTORY];
++    [[unroll]] for(uint i=0;i<HISTORY;i++)
++        x[i]=readf(first==0 ? p.history+idx*HISTORY+i : p.x+(first+i-HISTORY)*p.stride+idx);
++    [[unroll]] for(uint i=0;i<TOKENS;i++) x[HISTORY+i]=readf(p.x+(first+i)*p.stride+idx);
++    [[unroll]] for(uint t=0;t<TOKENS;t++) {
++#if DILATION==1
++        float v=x[t+3]*f.w;
++        v+=x[t]*f.x; v+=x[t+1]*f.y; v+=x[t+2]*f.z;
++        v=v*(1.0/(1.0+exp(-v)));
++#else
++        float v=dot(f.xy,vec2(x[t],x[t+3]))+dot(f.zw,vec2(x[t+6],x[t+9]));
++        v=v*(1.0/(1.0+exp(-v)));
++        uint at=(first+t)*p.out_stride+idx;
++        v=readf(p.hidden+at)+(readf(p.gated+at)+v);
++#endif
++        w[p.outvec+(first+t)*p.out_stride+idx]=floatBitsToUint(v);
++    }
++}
++#endif
+diff --git a/shaders/qwen4_delta_coefficients.comp b/shaders/qwen4_delta_coefficients.comp
+new file mode 100644
+index 0000000..3e2639b
+--- /dev/null
++++ b/shaders/qwen4_delta_coefficients.comp
+@@ -0,0 +1,28 @@
++#version 460
++#extension GL_KHR_shader_subgroup_shuffle : require
++#extension GL_KHR_shader_subgroup_arithmetic : require
++// The recurrent coefficients (op 33) of a prompt batch. The value heads that
++// share a query and key head also share their two norms.
++layout(local_size_x=64) in;
++layout(binding=0,std430) buffer Arena { uint w[]; };
++layout(push_constant) uniform Params { uint x,alpha,beta,dt_bias,ssm_a,coefficients,x_stride,beta_stride,kh,vh,eps; } p;
++shared float scratch[64];
++uint lane=gl_LocalInvocationIndex;
++#define QWEN4
++#include "wave_sum64.glsl"
++float readf(uint at) { return uintBitsToFloat(w[at]); }
++void main() {
++    uint token=gl_WorkGroupID.y,head=gl_WorkGroupID.x,q=p.x+token*p.x_stride+head*128,k=q+p.kh*128;
++    float qs=0,ks=0;
++    for(uint t=lane;t<128;t+=64) { float x=readf(q+t),y=readf(k+t); qs+=x*x; ks+=y*y; }
++    float qscale=inversesqrt(sum64(qs)+uintBitsToFloat(p.eps))*inversesqrt(128.0);
++    float kscale=inversesqrt(sum64(ks)+uintBitsToFloat(p.eps));
++    uint row=head+lane*p.kh;
++    if(row<p.vh) {
++        uint at=p.coefficients+4*(token*p.vh+row),b=token*p.beta_stride+row;
++        float a=readf(p.alpha+b)+readf(p.dt_bias+row);
++        w[at]=floatBitsToUint(qscale); w[at+1]=floatBitsToUint(kscale);
++        w[at+2]=floatBitsToUint(exp(readf(p.ssm_a+row)*(max(a,0.0)+log(1.0+exp(-abs(a))))));
++        w[at+3]=floatBitsToUint(1.0/(1.0+exp(-readf(p.beta+b))));
++    }
++}
+diff --git a/shaders/qwen4_delta_rows.comp b/shaders/qwen4_delta_rows.comp
+new file mode 100644
+index 0000000..f437320
+--- /dev/null
++++ b/shaders/qwen4_delta_rows.comp
+@@ -0,0 +1,69 @@
++#version 460
++#extension GL_KHR_shader_subgroup_ballot : require
++#extension GL_KHR_shader_subgroup_shuffle : require
++#extension GL_EXT_control_flow_attributes : require
++// The recurrent update of qwen4_delta_wave with less traffic. The 32 lanes
++// split the 128 key elements, so a wave reads each key and query once and
++// applies them to ROWS value channels, which the narrower layout read ROWS*2
++// times. All ROWS reductions share one butterfly that leaves channel r in the
++// lanes congruent to r. Tokens stay in order, in FP32; only the order of
++// additions inside the two reductions differs from the scalar recurrence.
++#define ROWS 8
++#define CHUNK 2
++layout(local_size_x=32) in;
++layout(binding=0,std430) buffer Arena { uint w[]; };
++layout(push_constant) uniform Params { uint x,coefficients,state,result,kh,vh,batch,position,saved; } p;
++vec4 load4(uint i) { return uintBitsToFloat(uvec4(w[i],w[i+1],w[i+2],w[i+3])); }
++
++struct Token { vec4 key,query; float value,decay,beta; };
++uint lane, row, head, valid;
++
++void load_token(uint i, out Token token) {
++    uint t=min(valid-1,i), base=p.x+t*128*(2*p.kh+p.vh), q=base+(head%p.kh)*128+lane*4;
++    vec4 c=load4(p.coefficients+4*(t*p.vh+head));
++    token.query=load4(q)*c.x; token.key=load4(q+128*p.kh)*c.y;
++    token.value=uintBitsToFloat(w[base+256*p.kh+row+lane%ROWS]);
++    token.decay=c.z; token.beta=c.w;
++}
++
++// Sum channel r over all lanes into the lanes with index r modulo ROWS.
++float reduce(vec4 x[ROWS]) {
++    float v[ROWS];
++    [[unroll]] for(uint r=0;r<ROWS;r++) v[r]=(x[r].x+x[r].y)+(x[r].z+x[r].w);
++    uint bit=1;
++    [[unroll]] for(uint n=ROWS/2;n>0;n/=2) {
++        bool odd=(lane&bit)!=0;
++        [[unroll]] for(uint i=0;i<n;i++) v[i]=(odd ? v[2*i+1] : v[2*i])+subgroupShuffleXor(odd ? v[2*i] : v[2*i+1],bit);
++        bit*=2;
++    }
++    [[unroll]] for(uint b=ROWS;b<32;b*=2) v[0]+=subgroupShuffleXor(v[0],b);
++    return v[0];
++}
++
++void main() {
++    lane=gl_SubgroupInvocationID; row=gl_WorkGroupID.x*ROWS; head=row/128;
++    valid=min(p.batch,w[p.position+p.batch-1]-w[p.position]+1);
++    vec4 s[ROWS];
++    [[unroll]] for(uint r=0;r<ROWS;r++) s[r]=load4(p.state+(row+r)*128+lane*4);
++    Token ahead[CHUNK];
++    [[unroll]] for(uint i=0;i<CHUNK;i++) load_token(i,ahead[i]);
++    for(uint group=0;group<valid;group+=CHUNK) {
++        Token now[CHUNK]=ahead;
++        // The next tokens travel while these are applied.
++        [[unroll]] for(uint i=0;i<CHUNK;i++) load_token(group+CHUNK+i,ahead[i]);
++        [[unroll]] for(uint i=0;i<CHUNK;i++) {
++            if(group+i>=valid) break;
++            vec4 t[ROWS];
++            [[unroll]] for(uint r=0;r<ROWS;r++) { s[r]*=now[i].decay; t[r]=s[r]*now[i].key; }
++            float err=(now[i].value-reduce(t))*now[i].beta;
++            [[unroll]] for(uint r=0;r<ROWS;r++) { s[r]=fma(vec4(subgroupBroadcast(err,r)),now[i].key,s[r]); t[r]=s[r]*now[i].query; }
++            float y=reduce(t);
++            if(lane<ROWS) w[p.result+(group+i)*128*p.vh+row+lane]=floatBitsToUint(y);
++        }
++    }
++    [[unroll]] for(uint r=0;r<ROWS;r++) {
++        uint at=p.state+(row+r)*128+lane*4;
++        uvec4 v=floatBitsToUint(s[r]);
++        w[at]=v.x; w[at+1]=v.y; w[at+2]=v.z; w[at+3]=v.w;
++    }
++}
+diff --git a/shaders/qwen4_dense_wmma.comp b/shaders/qwen4_dense_wmma.comp
+index 6fbd4c0..79e4166 100644
+--- a/shaders/qwen4_dense_wmma.comp
++++ b/shaders/qwen4_dense_wmma.comp
+@@ -1,4 +1,12 @@
+ #version 460
++// One 16x16 matrix kernel for all prompt projections. FUSE_HC: the stream
++// mixer. SMALL_TILE: 64 x 64 instead of 128 x 128. HALF_WEIGHTS: binary16
++// weight planes and FP32 inputs. FUSE_FFN: the shared expert's gate and up
++// matrices. STREAM_TILES: each of the four streams (a quarter of the columns)
++// in its own workgroup.
++#ifdef FUSE_FFN
++#define COMPACT_BACKBONE
++#endif
+ #ifdef COMPACT_BACKBONE
+ #extension GL_EXT_integer_dot_product : require
+ #endif
+@@ -29,6 +37,19 @@ layout(constant_id=0) const uint format=44;
+ shared uint a_tile[TILE*STRIDE], b_tile[TILE*STRIDE];
+ #include "qwen4_matrix_half.glsl"
+ struct Input {
++#ifdef HALF_WEIGHTS
++    uint weights[16];
++    vec2 x[16];
++};
++void fetch(uint row,uint token,uint kb,out Input v) {
++    // Column pairs of 32 neighbouring blocks share a plane (Weights.bf16_planes).
++    uint blocks=p.cols/32,wi=p.a+(row*blocks+(kb&~31u))*16+(kb&31u),q=p.x+(token*blocks+kb)*32;
++    [[unroll]] for(uint j=0;j<16;j++) {
++        v.weights[j]=private_words[wi+32*j];
++        v.x[j]=uintBitsToFloat(uvec2(w[q+2*j],w[q+2*j+1]));
++    }
++}
++#else
+ #ifdef COMPACT_BACKBONE
+     QuantBlock quant;
+ #else
+@@ -38,9 +59,13 @@ struct Input {
+     float xs;
+     uint x[8];
+ };
+-void fetch(uint wi,uint q,out Input v) {
++void fetch(uint row,uint token,uint kb,out Input v) {
++    uint blocks=p.cols/32,wi=row*blocks+kb,q=p.qx+(token*blocks+kb)*10,weights=p.a;
+ #ifdef COMPACT_BACKBONE
+-    load_quant_block(p.a,(format&255)-32,wi,v.quant);
++#ifdef FUSE_FFN
++    if((gl_LocalInvocationIndex&32u)!=0) weights=p.b;
++#endif
++    load_quant_block(weights,(format&255)-32,wi,v.quant);
+ #else
+     uint tile=p.a+(wi/32)*272,wl=wi%32;
+     v.ws=unpackHalf2x16(private_words[tile+256+wl/2])[wl%2];
+@@ -49,6 +74,7 @@ void fetch(uint wi,uint q,out Input v) {
+     v.xs=uintBitsToFloat(w[q]);
+     [[unroll]] for(uint j=0;j<8;j++) v.x[j]=w[q+1+j];
+ }
++#endif
+ void main() {
+     uint tid=gl_LocalInvocationIndex,lane=gl_SubgroupInvocationID,wave=gl_SubgroupID;
+     uint linear=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
+@@ -57,11 +83,23 @@ void main() {
+     uint channel=row/4;
+ #endif
+     uint blocks=p.cols/32;
++#ifdef STREAM_TILES
++    uint stream=row/256,first_block=stream*64,last_block=first_block+64;
++    row%=256;
++#else
++    uint first_block=0,last_block=blocks;
++#endif
++#ifdef FUSE_FFN
++    row/=2;
++#endif
+     MAT(float,gl_MatrixUseAccumulator) acc[8];
+     [[unroll]] for(uint i=0;i<8;i++) acc[i]=MAT(float,gl_MatrixUseAccumulator)(0.0);
+     uint r=tid/2;
+ #ifdef FUSE_HC
+     uint wr=(r/32)*2048+channel+r%32;
++#elif defined(FUSE_FFN)
++    // Rows 0-15 and 32-47 of the tile are gate rows, the others up rows.
++    uint wr=row+(r/32)*16+r%16;
+ #else
+     uint wr=row+r;
+ #endif
+@@ -70,9 +108,15 @@ void main() {
+     bool asymmetric=fmt==G_Q4 || fmt==G_Q5;
+ #endif
+     Input next;
+-    fetch(wr*blocks+tid%2,p.qx+((token+r)*blocks+tid%2)*10,next);
+-    for(uint k=0;k<blocks;k+=2) {
++    fetch(wr,token+r,first_block+tid%2,next);
++    for(uint k=first_block;k<last_block;k+=2) {
+         uint kb=k+tid%2;
++#ifdef HALF_WEIGHTS
++        [[unroll]] for(uint j=0;j<16;j++) {
++            uint at=r*STRIDE+(tid%2)*16+j;
++            a_tile[at]=packHalf2x16(next.x[j]); b_tile[at]=next.weights[j];
++        }
++#else
+ #ifdef COMPACT_BACKBONE
+         QuantBlock quant=next.quant;
+ #else
+@@ -91,9 +135,10 @@ void main() {
+             a_tile[at]=a.x; a_tile[at+1]=a.y;
+             b_tile[at]=b.x; b_tile[at+1]=b.y;
+         }
++#endif
+         barrier();
+         // The next blocks and inputs travel while this step multiplies.
+-        if(k+2<blocks) fetch(wr*blocks+kb+2,p.qx+((token+r)*blocks+kb+2)*10,next);
++        if(k+2<last_block) fetch(wr,token+r,kb+2,next);
+         [[unroll]] for(uint k16=0;k16<4;k16++) {
+ #ifdef FUSE_HC
+             MAT(float16_t,gl_MatrixUseA) a[2];
+@@ -127,10 +172,21 @@ void main() {
+         }
+         w[p.outvec+t*2048+c]=floatBitsToUint(mixed*0.25);
+     }
++#elif defined(FUSE_FFN)
++    [[unroll]] for(uint i=0;i<TOKEN_PANELS;i++) [[unroll]] for(uint e=0;e<8;e++) {
++        uint t=token+(wave%2)*(TOKEN_PANELS*16)+i*16+2*e+lane/16,c=row+(wave/2)*16+lane%16;
++        float gate=acc[i*2][e],up=acc[i*2+1][e];
++        if(p.inv!=0) { float inv=uintBitsToFloat(w[p.inv+t]); gate*=inv; up*=inv; }
++        w[p.outvec+t*p.rows+c]=floatBitsToUint(gate/(1.0+exp(-gate))*up);
++    }
+ #else
+     [[unroll]] for(uint i=0;i<TOKEN_PANELS;i++) [[unroll]] for(uint j=0;j<2;j++) [[unroll]] for(uint e=0;e<8;e++) {
+         uint t=token+(wave%2)*(TOKEN_PANELS*16)+i*16+2*e+lane/16,r=row+(wave/2)*32+j*16+lane%16;
++#ifdef STREAM_TILES
++        uint at=t*1024+stream*256+r;
++#else
+         uint at=t*p.rows+r;
++#endif
+         float v=acc[i*2+j][e];
+         if(p.inv!=0) v*=uintBitsToFloat(w[p.inv+t]);
+         if(p.residual!=0) v+=uintBitsToFloat(w[p.residual+at]);
+diff --git a/shaders/qwen4_expert_sum.comp b/shaders/qwen4_expert_sum.comp
+new file mode 100644
+index 0000000..da82684
+--- /dev/null
++++ b/shaders/qwen4_expert_sum.comp
+@@ -0,0 +1,19 @@
++#version 460
++#extension GL_EXT_control_flow_attributes : require
++// Weighted sum of a token's routed experts plus the gated shared expert
++// (op 26). qwen4_routed_wmma stores the routed outputs in binary16, channels
++// c and c+16 of a 32-channel block in one word.
++layout(local_size_x=64) in;
++layout(binding=0,std430) buffer Arena { uint w[]; };
++layout(push_constant) uniform Params { uint routed,routing,shared_out,result,cols,used,gate; } p;
++float readf(uint at) { return uintBitsToFloat(w[at]); }
++void main() {
++    uint token=gl_WorkGroupID.y,lane=gl_LocalInvocationIndex,block=gl_WorkGroupID.x*4+lane/16,c=block*32+lane%16;
++    vec2 v=vec2(0);
++    [[unroll]] for(uint i=0;i<8;i++)
++        v+=unpackHalf2x16(w[p.routed+(token*8+i)*(p.cols/2)+block*16+lane%16])*readf(p.routing+token*8+i);
++    float g=1.0/(1.0+exp(-readf(p.gate+token)));
++    uint at=p.shared_out+token*p.cols+c,dst=p.result+token*p.cols+c;
++    v+=g*vec2(readf(at),readf(at+16));
++    w[dst]=floatBitsToUint(v.x); w[dst+16]=floatBitsToUint(v.y);
++}
+diff --git a/shaders/qwen4_mixer_low.comp b/shaders/qwen4_mixer_low.comp
+new file mode 100644
+index 0000000..52a64d9
+--- /dev/null
++++ b/shaders/qwen4_mixer_low.comp
+@@ -0,0 +1,24 @@
++#version 460
++#extension GL_KHR_shader_subgroup_clustered : require
++#extension GL_KHR_shader_subgroup_shuffle : require
++#extension GL_EXT_control_flow_attributes : require
++// The mixer's 256 low-rank channels: sum the four stream products of
++// qwen4_down_wmma, apply SiLU (op 21) and pack to Q8 for the up projection.
++layout(local_size_x=64) in;
++layout(binding=0,std430) buffer Arena { uint w[]; };
++layout(push_constant) uniform Params { uint products,qx; } p;
++void main() {
++    uint token=gl_WorkGroupID.y,lane=gl_LocalInvocationIndex;
++    [[unroll]] for(uint j=0;j<4;j++) {
++        uint c=lane+64*j; float v=0.0;
++        [[unroll]] for(uint s=0;s<4;s++) v+=uintBitsToFloat(w[p.products+token*1024+s*256+c]);
++        v*=0.25; v*=1.0/(1.0+exp(-v));
++        float scale=subgroupClusteredMax(abs(v),32)/127.0;
++        int code=scale==0 ? 0 : int(roundEven(v/scale));
++        int sum=subgroupClusteredAdd(code,32);
++        uint q=p.qx+(token*8+c/32)*10,bits=uint(code)&255u;
++        uint pack=bits|(subgroupShuffleXor(bits,1)<<8)|(subgroupShuffleXor(bits,2)<<16)|(subgroupShuffleXor(bits,3)<<24);
++        if(lane%32==0) { w[q]=floatBitsToUint(scale); w[q+9]=uint(sum); }
++        if(lane%4==0) w[q+1+(lane%32)/4]=pack;
++    }
++}
+diff --git a/shaders/qwen4_pack_q8.comp b/shaders/qwen4_pack_q8.comp
+new file mode 100644
+index 0000000..c50d13b
+--- /dev/null
++++ b/shaders/qwen4_pack_q8.comp
+@@ -0,0 +1,23 @@
++#version 460
++#extension GL_EXT_control_flow_attributes : require
++#extension GL_KHR_shader_subgroup_clustered : require
++#extension GL_KHR_shader_subgroup_shuffle : require
++// Q8 packing of prompt rows (prepare.comp without its optional inputs), eight
++// blocks of 32 values per workgroup.
++layout(local_size_x=64) in;
++layout(binding=0,std430) buffer Arena { uint w[]; };
++layout(push_constant) uniform Params { uint x,qx,x_stride,qx_stride; } p;
++void main() {
++    uint lane=gl_LocalInvocationIndex,first=gl_WorkGroupID.x*256,token=gl_WorkGroupID.y;
++    [[unroll]] for(uint j=0;j<4;j++) {
++        uint i=first+64*j+lane;
++        float v=uintBitsToFloat(w[p.x+token*p.x_stride+i]);
++        float scale=subgroupClusteredMax(abs(v),32)/127.0;
++        int code=scale==0 ? 0 : int(roundEven(v/scale));
++        int sum=subgroupClusteredAdd(code,32);
++        uint q=p.qx+token*p.qx_stride+(i/32)*10,bits=uint(code)&255u;
++        uint pack=bits|(subgroupShuffleXor(bits,1)<<8)|(subgroupShuffleXor(bits,2)<<16)|(subgroupShuffleXor(bits,3)<<24);
++        if(lane%32==0) { w[q]=floatBitsToUint(scale); w[q+9]=uint(sum); }
++        if(lane%4==0) w[q+1+(lane%32)/4]=pack;
++    }
++}
+diff --git a/shaders/qwen4_routed_wmma.comp b/shaders/qwen4_routed_wmma.comp
+index 91d959f..ddea3f5 100644
+--- a/shaders/qwen4_routed_wmma.comp
++++ b/shaders/qwen4_routed_wmma.comp
+@@ -100,8 +100,8 @@ void main() {
+         uint job=jobs[min(t,n-1)];
+         if(second_format==0) {
+             if(t<n) {
+-                w[p.outvec+job*p.rows+row]=floatBitsToUint(acc[i*2][e]);
+-                w[p.outvec+job*p.rows+row+16]=floatBitsToUint(acc[i*2+1][e]);
++                // Read back by qwen4_expert_sum: channels c and c+16 share a word.
++                w[p.outvec+job*(p.rows/2)+(row/32)*16+lane%16]=packHalf2x16(vec2(acc[i*2][e],acc[i*2+1][e]));
+             }
+         } else {
+             vec2 g=vec2(acc[2*i][e],acc[2*i+1][e]);

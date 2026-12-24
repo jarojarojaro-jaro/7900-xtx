@@ -1,0 +1,736 @@
+diff --git a/ext/citri/engine/museglimmer15/rx7900xtx/compute.c b/ext/citri/engine/museglimmer15/rx7900xtx/compute.c
+index 68e7418..a517d37 100644
+--- a/ext/citri/engine/museglimmer15/rx7900xtx/compute.c
++++ b/ext/citri/engine/museglimmer15/rx7900xtx/compute.c
+@@ -234,6 +234,15 @@ static VALUE r_vram_available(VALUE self, VALUE index) {
+     return ULL2NUM(bytes);
+ }
+ 
++static VALUE r_driver(VALUE self, VALUE index) {
++    char error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128];
++    uint32_t id, version;
++    int status = citri_driver(NIL_P(index) ? -1 : NUM2INT(index), &id, &version, error);
++    if (*error) rb_raise(rb_eArgError, "%s", error);
++    if (status) rb_raise(rb_eRuntimeError, "Vulkan returned %d", status);
++    return rb_ary_new_from_args(2, UINT2NUM(id), UINT2NUM(version));
++}
++
+ static VALUE r_release_region(VALUE self, VALUE region) {
+     return INT2NUM(citri_region_release(region_of(region)));
+ }
+@@ -473,6 +482,7 @@ void citri_init_compute(VALUE citri) {
+     rb_define_singleton_method(mod, "free_region", r_free_region, 1);
+     rb_define_singleton_method(mod, "region_alignment", r_region_alignment, 1);
+     rb_define_singleton_method(mod, "vram_available", r_vram_available, 1);
++    rb_define_singleton_method(mod, "driver", r_driver, 1);
+     rb_define_singleton_method(mod, "release_region", r_release_region, 1);
+     rb_define_singleton_method(mod, "acquire_region", r_acquire_region, 1);
+     rb_define_singleton_method(mod, "pci_address", r_pci_address, 1);
+diff --git a/ext/citri/engine/museglimmer15/rx7900xtx/shaders.mk b/ext/citri/engine/museglimmer15/rx7900xtx/shaders.mk
+index 5669896..7bcdd30 100644
+--- a/ext/citri/engine/museglimmer15/rx7900xtx/shaders.mk
++++ b/ext/citri/engine/museglimmer15/rx7900xtx/shaders.mk
+@@ -16,7 +16,7 @@ build/iq-tables.bin: build/iq-tables
+ 
+ # The kernels Muse Glimmer loads (see lib/citri/engine/museglimmer15/rx7900xtx).
+ SHADERS = decode_muse decode_muse_prompt dflash2_top16 muse_attention muse_attention_prompt muse_features \
+-    muse_expand_codes muse_matrix_f16 muse_matrix_f16_swiglu muse_matrix_int8 muse_matrix_swiglu muse_norm_scalar muse_prompt_attention muse_prompt_attention4 muse_prompt_attention4_short \
++    muse_expand_codes muse_matrix_f16 muse_matrix_f16_swiglu muse_matrix_int8 muse_matrix_int8_64 muse_matrix_swiglu muse_matrix_swiglu_64 muse_norm_scalar muse_prompt_attention muse_prompt_attention4 muse_prompt_attention4_short \
+     muse_prompt_attention_full muse_prompt_attention_full_short muse_prompt_attention_short muse_selector muse_verify_f16 muse_verify_int8 \
+     muse_verify_rows2 muse_verify_rows4 muse_verify_rows8 muse_verify_rows16 muse_verify_rows_swiglu2 muse_verify_rows_swiglu4 muse_verify_rows_swiglu8 muse_verify_rows_swiglu16 \
+     muse_verify_swiglu prepare prepare_prompt prompt_attention qwen4_backbone_wmma qwen4_verify_partial \
+@@ -56,6 +56,13 @@ build/muse_matrix_int8.spv: shaders/muse_matrix_int8.comp shaders/private_words.
+ build/muse_matrix_swiglu.spv: shaders/muse_matrix_int8.comp shaders/private_words.glsl | build
+ 	glslc --target-env=vulkan1.3 -DSWIGLU -O $< -o $@
+ 
++# The 64-row tile for RADV from Mesa 25.3 (MuseGlimmer.matrix_rows).
++build/muse_matrix_int8_64.spv: shaders/muse_matrix_int8.comp shaders/private_words.glsl | build
++	glslc --target-env=vulkan1.3 -DROWS=64 -DFETCHOPT -DFETCHFIRST -DBANKSWIZ -O $< -o $@
++
++build/muse_matrix_swiglu_64.spv: shaders/muse_matrix_int8.comp shaders/private_words.glsl | build
++	glslc --target-env=vulkan1.3 -DSWIGLU -DROWS=64 -DFETCHOPT -DFETCHFIRST -DBANKSWIZ -O $< -o $@
++
+ build/muse_norm_scalar.spv: shaders/muse_norm_scalar.comp | build
+ 	glslc --target-env=vulkan1.3 -O $< -o $@
+ 
+diff --git a/lib/citri/engine/museglimmer15/rx7900xtx/graph_prefill.rb b/lib/citri/engine/museglimmer15/rx7900xtx/graph_prefill.rb
+index 68fdd67..65598f6 100644
+--- a/lib/citri/engine/museglimmer15/rx7900xtx/graph_prefill.rb
++++ b/lib/citri/engine/museglimmer15/rx7900xtx/graph_prefill.rb
+@@ -21,7 +21,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+                 else
+                   shader || 'projection'
+                 end
+-        if ENV['CITRI_PROFILE_WEIGHTS']=='1' && %w[tile_prompt qwen4_verify_partial projection muse_matrix_f16 muse_matrix_f16_swiglu muse_matrix_int8 muse_matrix_swiglu qwen4_backbone_wmma].include?(label)
++        if ENV['CITRI_PROFILE_WEIGHTS']=='1' && %w[tile_prompt qwen4_verify_partial projection muse_matrix_f16 muse_matrix_f16_swiglu muse_matrix_int8 muse_matrix_int8_64 muse_matrix_swiglu muse_matrix_swiglu_64 qwen4_backbone_wmma].include?(label)
+           @weight_labels ||= @weights.values.to_h { |offset,t,_| [offset,"#{t.name.sub(/\Ablk\.\d+\./,'').delete_suffix('.weight')} #{t.type} #{t.dims.first(2).join('x')}"] }
+           names = params.unpack('L16')[4,2].reject(&:zero?).map { |offset| @weight_labels.fetch(offset,'?') }
+           label = "#{label} #{names.join('+')}"
+diff --git a/lib/citri/engine/museglimmer15/rx7900xtx/muse_glimmer.rb b/lib/citri/engine/museglimmer15/rx7900xtx/muse_glimmer.rb
+index 319bf65..a4065bf 100644
+--- a/lib/citri/engine/museglimmer15/rx7900xtx/muse_glimmer.rb
++++ b/lib/citri/engine/museglimmer15/rx7900xtx/muse_glimmer.rb
+@@ -78,7 +78,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+     # Prompt projections of one input (Q/K/V/gate, FFN gate and up) run
+     # without barriers between them, so that the small K and V products
+     # share the GPU with the others.
+-    PROMPT_PROJECTIONS = %w[muse_matrix_int8 muse_matrix_swiglu muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 qwen4_backbone_wmma tile_prompt qwen4_verify_partial muse_verify_rows2 muse_verify_rows4 muse_verify_rows8 muse_verify_rows16].freeze
++    PROMPT_PROJECTIONS = %w[muse_matrix_int8 muse_matrix_int8_64 muse_matrix_swiglu muse_matrix_swiglu_64 muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 qwen4_backbone_wmma tile_prompt qwen4_verify_partial muse_verify_rows2 muse_verify_rows4 muse_verify_rows8 muse_verify_rows16].freeze
+     def build_prompt_schedule
+       # Each schedule (the prompt batch, verification widths) fuses its own.
+       @fused_stats = {}
+@@ -153,7 +153,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+     def decode_shader = 'decode_muse'
+     def attention_shader = 'muse_attention'
+     def tile_formats = TILES
+-    WAVE32 = (%w[tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_swiglu muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full muse_prompt_attention_short muse_prompt_attention4_short muse_prompt_attention_full_short] + [2, 4, 8, 16].flat_map { |t| ["muse_verify_rows#{t}", "muse_verify_rows_swiglu#{t}"] }).freeze
++    WAVE32 = (%w[tile_matvec qwen4_backbone_wmma muse_matrix_int8 muse_matrix_int8_64 muse_matrix_swiglu muse_matrix_swiglu_64 muse_matrix_f16 muse_matrix_f16_swiglu muse_verify_int8 muse_verify_swiglu muse_verify_f16 muse_prompt_attention muse_prompt_attention4 muse_prompt_attention_full muse_prompt_attention_short muse_prompt_attention4_short muse_prompt_attention_full_short] + [2, 4, 8, 16].flat_map { |t| ["muse_verify_rows#{t}", "muse_verify_rows_swiglu#{t}"] }).freeze
+     def variant_loader(shader) = WAVE32.include?(shader) ? :add_wave32_variant : super
+     # Matrix prompt attention stages each K/V chunk for this many query heads.
+     def prompt_attention_waves = 8
+@@ -178,7 +178,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+ 
+     # The kernels that fuse a gate and up pair's SwiGLU and the statistics of
+     # its quantization.
+-    SWIGLU_KERNELS = { 'muse_matrix_int8' => 'muse_matrix_swiglu', 'muse_matrix_f16' => 'muse_matrix_f16_swiglu' }.freeze
++    SWIGLU_KERNELS = { 'muse_matrix_int8' => 'muse_matrix_swiglu', 'muse_matrix_int8_64' => 'muse_matrix_swiglu_64', 'muse_matrix_f16' => 'muse_matrix_f16_swiglu' }.freeze
+ 
+     # The token counts muse_verify_rows is built for. Past eight, weights with
+     # shared scales run faster on muse_verify_int8's matrix products.
+@@ -215,7 +215,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+       # weights expanded with their block scales (CITRI_MUSE_BACKBONE=1
+       # selects qwen4_backbone_wmma for comparison).
+       if ENV['CITRI_MUSE_BACKBONE'] || (args[3] % 128).nonzero? then 'qwen4_backbone_wmma'
+-      elsif shared && (args[3] % 256).zero? then 'muse_matrix_int8'
++      elsif shared && (args[3] % 256).zero? then MuseGlimmer.matrix_rows == 64 ? 'muse_matrix_int8_64' : 'muse_matrix_int8'
+       else 'muse_matrix_f16'
+       end
+     end
+@@ -232,6 +232,36 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+       stats_op if stats_op && stats_op[2][0] == 26 && stats_op[2][2..5].all?(&:zero?)
+     end
+ 
++    # RADV_ID: VK_DRIVER_ID_MESA_RADV. From Mesa 25.3, RADV runs shaders that
++    # use shared memory in CU mode (dd2f34c7772) instead of WGP mode.
++    RADV_ID = 3
++    CU_MODE_MESA = (25 << 22) | (3 << 12)
++
++    # Whether this process's Vulkan driver, which is the same for every AMD
++    # GPU it opens, runs prompt kernels in CU mode.
++    def self.cu_mode?
++      return @cu_mode unless @cu_mode.nil?
++      @cu_mode = begin
++        id, version = Compute.driver(nil)
++        id == RADV_ID && version >= CU_MODE_MESA
++      rescue ArgumentError, RuntimeError
++        false
++      end
++    end
++
++    # The int8 matrix kernel's rows per workgroup. In CU mode the 64-row tile
++    # with its staging options is faster, else the 128-row tile (Python
++    # prefill on an RX 7900 XTX, 64 against 128 rows: 879 against 1,308
++    # tokens/s on Mesa 25.2.8, 1,181 against 1,167 on 25.3.0, 1,192 against
++    # 1,171 on 26.2.4).
++    def self.matrix_rows = @matrix_rows ||= cu_mode? ? 64 : 128
++
++    # Whether prompt batches of more than 16 tokens build their attention
++    # queries in registers too (the _short kernels, REGISTER_QUERIES), as #2
++    # does: in CU mode, prefill was 2.0% faster with them, and before 25.3,
++    # 1.1% slower (Mesa 26.2.4 and 25.2.8 on an RX 7900 XTX).
++    def self.register_queries? = cu_mode?
++
+     # Projections of 128-token panels use matrix cores (int8 for Q4_K with
+     # one scale per super-block, else FP16). Gate and up run as two products
+     # whose rows are then combined.
+@@ -260,8 +290,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+         args = args.dup
+         args[0] = expanded_codes(args[1], args[3])
+       end
++      tile = shader == 'muse_matrix_int8_64' ? 64 : 128
+       if second.zero?
+-        @prompt_dispatches << [matrix, args.pack('L16'), rows/128, @batch/128]
++        @prompt_dispatches << [matrix, args.pack('L16'), rows/tile, @batch/128]
+         @expanded_until = @prompt_dispatches.size
+         return
+       end
+@@ -274,7 +305,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+         stats = @swiglu_stats.fetch(rows)
+         params = args.dup
+         params[10], params[11] = stats, @strides.fetch(stats)
+-        @prompt_dispatches << [prompt_kernel(SWIGLU_KERNELS.fetch(shader), [first, 0]), params.pack('L16'), rows/64, @batch/128]
++        @prompt_dispatches << [prompt_kernel(SWIGLU_KERNELS.fetch(shader), [first, 0]), params.pack('L16'), rows/(tile/2), @batch/128]
+         @expanded_until = @prompt_dispatches.size
+         @fused_stats[stats_op[2].object_id] = [stats_op[2][6], stats]
+         return
+@@ -283,7 +314,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+       [[gate, args[4]], [up, args[5]]].each do |out, weight|
+         params = args.dup
+         params[2], params[4], params[5] = out, weight, 0
+-        @prompt_dispatches << [matrix, params.pack('L16'), rows/128, @batch/128]
++        @prompt_dispatches << [matrix, params.pack('L16'), rows/tile, @batch/128]
+       end
+       @expanded_until = @prompt_dispatches.size
+       prompt_op(0, (rows + 63) / 64, [3, gate, up, args[2], rows] + [0]*11, 0, @batch)
+@@ -455,7 +486,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+         split = prompt_split(args)
+         kernel = ring.zero? ? 'muse_prompt_attention_full' : prompt_attention_kernel
+         # Short batches build the queries in registers.
+-        kernel = prompt_kernel(@batch <= 16 ? "#{kernel}_short" : kernel, [0, 0])
++        # The drafter's 4-wave kernels keep #2's measured scope (8 waves).
++        short = @batch <= 16 || (MuseGlimmer.register_queries? && prompt_attention_waves == 8)
++        kernel = prompt_kernel(short ? "#{kernel}_short" : kernel, [0, 0])
+         collect = merge.dup
+         collect[1], collect[6], collect[7] = partial, tiles, split
+         if @batch <= 16 || ring.zero?
+@@ -551,6 +584,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+       first, branch_x, branch_weight = @branch_ops[b] if branch
+       if first && @dispatches[-4].equal?(first) && @emb <= NORM_UNIT_WIDTH
+         @norm_units << [first, @dispatches.last, 4, [branch_x, branch_weight, x, h, norm_weight, qx, bits(POST_NORM_EPS), @eps, @emb]]
++      elsif !branch && @emb <= NORM_UNIT_WIDTH
++        # Without a branch, the norm and its quantization as one unit.
++        @norm_units << [@dispatches[-2], @dispatches.last, 2, [0, 0, x, 0, norm_weight, qx, 0, @eps, @emb]]
+       end
+       [branch ? h : x, qx]
+     end
+@@ -589,9 +625,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+       result
+     end
+ 
+-    # Verification windows and the drafter's block run the norm units too.
++    # Verification windows, the drafter's block and prompt batches run the
++    # norm units too (in prompt batches, from #2: about 2% faster prefill
++    # with Mesa 25.2 and 26.2 on an RX 7900 XTX).
+     def prompt_operations
+-      return super unless @batch.between?(2, 16)
++      return super unless @batch.between?(2, 16) || @batch >= 64
+       fuse_norm_units(super, rows: @batch)
+     end
+ 
+@@ -616,6 +654,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+       weighted, inv = branch
+       y = alloc(@emb)
+       record(0, (@emb + 63) / 64, 10, residual, weighted, y, inv, @emb)
++      # The branch norm and the residual addition as one unit, which writes
++      # the sum only (no qx).
++      first, branch_x, branch_weight = @branch_ops[weighted]
++      if first && @dispatches[-3].equal?(first) && @emb <= NORM_UNIT_WIDTH
++        @norm_units << [first, @dispatches.last, 3, [branch_x, branch_weight, residual, y, 0, 0, bits(POST_NORM_EPS), 0, @emb]]
++      end
+       y
+     end
+ 
+diff --git a/shaders/muse_matrix_int8.comp b/shaders/muse_matrix_int8.comp
+index e30654b..d49cf97 100644
+--- a/shaders/muse_matrix_int8.comp
++++ b/shaders/muse_matrix_int8.comp
+@@ -12,35 +12,66 @@
+ // int8 with one scale per token. Per group g of 256 columns, a row's dot
+ // with a token is xs * (fx_g * sum(q*c) + fy_g * sum(c)): sixteen
+ // 16x16x16 int8 products give sum(q*c) exactly in int32, and the factors
+-// fold it into FP32 once per group. A workgroup of eight waves32 owns 128
+-// rows and 128 tokens, each wave 32 rows by 64 tokens as eight tiles, so
+-// that per sixteen columns two weight and four activation tile loads feed
+-// eight products. Each half group of 128 columns stages in shared memory:
+-// the weights' codes as int8 rows, and the activation codes copied from the
+-// Q8 blocks as token rows. The accumulator layout (element i of lane
+-// l: row 2i+l/16, column l%16) is checked at startup; a mismatch writes NaN.
++// fold it into FP32 once per group. A workgroup of eight waves32 owns ROWS
++// rows (128, or 64) and 128 tokens, each wave 32 rows by ACC_C*16 tokens
++// (64, or 32), so that per sixteen columns two weight and ACC_C activation
++// tile loads feed 2*ACC_C products. Each half group of 128 columns stages in
++// shared memory: the weights' codes as int8 rows, and the activation codes
++// copied from the Q8 blocks as token rows. The accumulator layout (element i
++// of lane l: row 2i+l/16, column l%16) is checked at startup; a mismatch
++// writes NaN.
++//
++// Which options are fastest depends on the driver (RX 7900 XTX, Python
++// prefill, unimo-chan's #2): RADV before Mesa 25.3 runs the 128-row tile
++// without options fastest. From 25.3, RADV runs shaders that use shared
++// memory in CU mode, where the 64-row tile with FETCHOPT, FETCHFIRST and
++// BANKSWIZ is about 15% faster (see shaders.mk and MuseGlimmer.matrix_rows).
++//
++// FETCHOPT: only the threads that store them load a block's metadata and a
++// token's code sums. FETCHFIRST: a stage starts the next stage's loads
++// before it stores its own. BANKSWIZ: shared memory rows of 8-byte units,
++// rows 8-15 of each 16 shifted by one unit, against bank conflicts in the
++// tile loads.
+ //
+ // SWIGLU builds the FFN's gate and up products in one: a workgroup's rows
+ // alternate sixteen gate rows (weights a) and the same sixteen up rows
+ // (weights b), so that a lane holds both values of an output, and it
+-// writes silu(gate)*up for 64 rows with the statistics op 26 would write
++// writes silu(gate)*up for OUT_ROWS rows with the statistics op 26 would write
+ // for them (sum of squares and absolute maximum per 32 values; p.stats,
+ // p.stats_stride words per token).
+ layout(binding=0,std430) buffer Arena { uint w[]; };
+ layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows,stats,stats_stride; } p;
+ #include "private_words.glsl"
+ #define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
++#ifndef ROWS
+ #define ROWS 128
++#endif
+ #define TOKENS 128
+ #define THREADS 256
++// Row groups of 32 (a wave's rows), waves per row group, and each wave's
++// tiles of 16 tokens.
++#define RG (ROWS/32)
++#define TG ((THREADS/32)/RG)
++#define ACC_C (TOKENS/(16*TG))
++// Weight and activation blocks each thread stages per stage.
++#define WB (ROWS*(STAGE/32)/THREADS)
++#define AB (TOKENS*(STAGE/32)/THREADS)
+ layout(local_size_x=THREADS) in;
+ #define GROUP 256
+ #define STAGE 128
+ // Rows of 128 int8 codes (eight 16-byte units), padded by one unit against
+ // bank conflicts in tile loads.
+ #define STRIDE (STAGE/16+1)
++#ifdef BANKSWIZ
++// The same rows in 8-byte units (18 a row with the padding), rows 8-15 of
++// each 16 one unit later.
++#define SWIZ_STRIDE (2*STRIDE)
++shared uvec2 codes[ROWS*SWIZ_STRIDE+2];
++shared uvec2 activations[TOKENS*SWIZ_STRIDE+2];
++#else
+ shared uvec4 codes[ROWS*STRIDE];
+ shared uvec4 activations[TOKENS*STRIDE];
++#endif
+ shared vec2 factors[ROWS];
+ // Sum of each token's codes over the group.
+ shared int totals[TOKENS];
+@@ -48,7 +79,7 @@ shared int32_t layout_probe[256];
+ #ifdef SWIGLU
+ #define OUT_ROWS (ROWS/2)
+ // Each row group's per-token partial statistics.
+-shared vec2 partial_stats[4][TOKENS];
++shared vec2 partial_stats[RG][TOKENS];
+ #else
+ #define OUT_ROWS ROWS
+ #endif
+@@ -79,24 +110,30 @@ vec2 half_round(vec2 values) {
+ // block has four metadata words after the codes. All eight sub-blocks share
+ // one scale and minimum. A Q8 block is ten words: the token's scale, eight
+ // code words and the codes' sum.
+-struct Staged { uvec4 weights[2]; uvec3 meta[2]; uvec4 x[2][2]; int total; };
++struct Staged { uvec4 weights[WB]; uvec3 meta[WB]; uvec4 x[AB][2]; int total; };
+ 
+-// Each thread stages two weight blocks and two activation blocks per stage;
++// Each thread stages WB weight blocks and AB activation blocks per stage;
+ // their addresses advance by four blocks a stage. weight_block: the first
+ // stage's block index in the weights (block_base its tensor); x_at: its
+ // first activation code word; total_at: the code sum word of the first block
+-// of token t%TOKENS. Every thread loads the metadata and the sums, without
+-// branches, so that the compiler need not wait for the loads before the
+-// stage's matrix products.
+-uint block_base[2], weight_block[2], x_at[2], total_at;
++// of token t%TOKENS. Without FETCHOPT every thread loads the metadata and
++// the sums, without branches, so that the compiler need not wait for the
++// loads before the stage's matrix products.
++uint block_base[WB], weight_block[WB], x_at[AB], total_at;
+ 
+ void fetch(uint s,out Staged d) {
+-    [[unroll]] for(uint r=0;r<2;r++) {
++    [[unroll]] for(uint r=0;r<WB;r++) {
+         uint idx=weight_block[r]+4*s;
+         uint tile=block_base[r]+(idx>>5)*144, lane=idx&31u;
+         d.weights[r]=uvec4(private_words[tile+lane],private_words[tile+32+lane],private_words[tile+64+lane],private_words[tile+96+lane]);
+         uint meta=tile+128+4*(lane>>3);
++#ifdef FETCHOPT
++        d.meta[r]=(gl_LocalInvocationIndex&3u)==0 ? uvec3(private_words[meta],private_words[meta+1],private_words[meta+2]) : uvec3(0);
++#else
+         d.meta[r]=uvec3(private_words[meta],private_words[meta+1],private_words[meta+2]);
++#endif
++    }
++    [[unroll]] for(uint r=0;r<AB;r++) {
+         uint at=x_at[r]+40*s;
+         d.x[r][0]=uvec4(w[at],w[at+1],w[at+2],w[at+3]);
+         d.x[r][1]=uvec4(w[at+4],w[at+5],w[at+6],w[at+7]);
+@@ -104,33 +141,74 @@ void fetch(uint s,out Staged d) {
+     // A group's eight code sums, fetched with its first stage.
+     uint at=total_at+40*s;
+     d.total=0;
++#ifdef FETCHOPT
++    if(gl_LocalInvocationIndex<TOKENS)
++#endif
+     [[unroll]] for(uint b=0;b<8;b++) d.total+=int(w[at+10*b]);
+ }
+ 
+-// Thread t writes rows (and tokens) t/4 and 64+t/4, part t%4.
++// Block index i=t+THREADS*r of thread t is row (or token) i/4, part i%4.
+ void store(uint s,Staged d) {
+     uint tid=gl_LocalInvocationIndex, part=tid&3u;
+     bool first=(s&1u)==0;
+     if(first && tid<TOKENS) totals[tid]=d.total;
+-    [[unroll]] for(uint r=0;r<2;r++) {
+-        uint row=(tid>>2)+64*r, at=row*STRIDE+2*part;
++    [[unroll]] for(uint r=0;r<WB;r++) {
++        uint row=(tid>>2)+(THREADS/4)*r;
+         uvec4 low=d.weights[r]&0x0f0f0f0fu, high=(d.weights[r]>>4)&0x0f0f0f0fu;
++#ifdef BANKSWIZ
++        uint at=row*SWIZ_STRIDE+4*part+((row>>3)&1u);
++        codes[at]=uvec2(low.x,high.x);
++        codes[at+1]=uvec2(low.y,high.y);
++        codes[at+2]=uvec2(low.z,high.z);
++        codes[at+3]=uvec2(low.w,high.w);
++#else
++        uint at=row*STRIDE+2*part;
+         codes[at]=uvec4(low.x,high.x,low.y,high.y);
+         codes[at+1]=uvec4(low.z,high.z,low.w,high.w);
++#endif
+         if(first && part==0)
+             factors[row]=half_round(unpackHalf2x16(d.meta[r].x)*vec2(d.meta[r].y&63u,-int(d.meta[r].z&63u)));
++    }
++    [[unroll]] for(uint r=0;r<AB;r++) {
++        uint token=(tid>>2)+(THREADS/4)*r;
++#ifdef BANKSWIZ
++        uint at=token*SWIZ_STRIDE+4*part+((token>>3)&1u);
++        activations[at]=d.x[r][0].xy;
++        activations[at+1]=d.x[r][0].zw;
++        activations[at+2]=d.x[r][1].xy;
++        activations[at+3]=d.x[r][1].zw;
++#else
++        uint at=token*STRIDE+2*part;
+         activations[at]=d.x[r][0];
+         activations[at+1]=d.x[r][1];
++#endif
+     }
+ }
+ 
++// A wave's tile loads: tokens at (or rows at) a staged row, column unit ks.
++void load_tokens(out MAT(int8_t,gl_MatrixUseB) m,uint token,uint ks) {
++#ifdef BANKSWIZ
++    coopMatLoad(m,activations,token*SWIZ_STRIDE+2*ks+((gl_SubgroupInvocationID>>3)&1u),SWIZ_STRIDE,gl_CooperativeMatrixLayoutColumnMajor);
++#else
++    coopMatLoad(m,activations,token*STRIDE+ks,STRIDE,gl_CooperativeMatrixLayoutColumnMajor);
++#endif
++}
++
++void load_rows(out MAT(int8_t,gl_MatrixUseA) m,uint row,uint ks) {
++#ifdef BANKSWIZ
++    coopMatLoad(m,codes,row*SWIZ_STRIDE+2*ks+((gl_SubgroupInvocationID>>3)&1u),SWIZ_STRIDE,gl_CooperativeMatrixLayoutRowMajor);
++#else
++    coopMatLoad(m,codes,row*STRIDE+ks,STRIDE,gl_CooperativeMatrixLayoutRowMajor);
++#endif
++}
++
+ void main() {
+     uint lane=gl_SubgroupInvocationID, wave=gl_SubgroupID, tid=gl_LocalInvocationIndex;
+     // Neighbouring workgroups share rows, so weight tiles mostly hit cache.
+     uint token_tiles=gl_NumWorkGroups.y;
+     uint linear=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
+     uint row0=(linear/token_tiles)*ROWS, token0=(linear%token_tiles)*TOKENS;
+-    uint wave_row=(wave/2)*32, wave_token=(wave%2)*64;
++    uint wave_row=(wave/TG)*32, wave_token=(wave%TG)*(TOKENS/TG);
+     uint blocks=p.cols/32, stages=p.cols/STAGE;
+ 
+     for(uint i=tid;i<256;i+=THREADS) layout_probe[i]=int32_t(i);
+@@ -144,59 +222,66 @@ void main() {
+         expected=subgroupAll(ok);
+     }
+ 
+-    MAT(float,gl_MatrixUseAccumulator) acc[2][4];
+-    [[unroll]] for(uint r=0;r<2;r++) [[unroll]] for(uint c=0;c<4;c++) acc[r][c]=MAT(float,gl_MatrixUseAccumulator)(0.0);
++    MAT(float,gl_MatrixUseAccumulator) acc[2][ACC_C];
++    [[unroll]] for(uint r=0;r<2;r++) [[unroll]] for(uint c=0;c<ACC_C;c++) acc[r][c]=MAT(float,gl_MatrixUseAccumulator)(0.0);
+     // Each stage's global words load into registers while the previous
+     // stage computes. A group of 256 columns is two stages; its sums start
+     // at zero and fold into FP32 after the second.
+     {
+         uint part=tid&3u;
+-        [[unroll]] for(uint r=0;r<2;r++) {
+-            uint row=(tid>>2)+64*r, base;
++        [[unroll]] for(uint r=0;r<WB;r++) {
++            uint row=(tid>>2)+(THREADS/4)*r, base;
+             weight_block[r]=weight_row(row0,row,base)*blocks+part;
+             block_base[r]=base;
+-            x_at[r]=p.qx+((token0+row)*blocks+part)*10+1;
+         }
++        [[unroll]] for(uint r=0;r<AB;r++)
++            x_at[r]=p.qx+((token0+(tid>>2)+(THREADS/4)*r)*blocks+part)*10+1;
+         total_at=p.qx+(token0+tid%TOKENS)*blocks*10+9;
+     }
+     // Stages alternate between two register buffers.
+     Staged even, odd;
+     fetch(0,even);
+     for(uint g=0;g<stages/2;g++) {
+-        MAT(int32_t,gl_MatrixUseAccumulator) sums[2][4];
+-        [[unroll]] for(uint r=0;r<2;r++) [[unroll]] for(uint c=0;c<4;c++) sums[r][c]=MAT(int32_t,gl_MatrixUseAccumulator)(0);
++        MAT(int32_t,gl_MatrixUseAccumulator) sums[2][ACC_C];
++        [[unroll]] for(uint r=0;r<2;r++) [[unroll]] for(uint c=0;c<ACC_C;c++) sums[r][c]=MAT(int32_t,gl_MatrixUseAccumulator)(0);
+         [[unroll]] for(uint h=0;h<2;h++) {
+             uint s=2*g+h;
+             barrier();
+-            if(h==0) store(s,even); else store(s,odd);
+-            barrier();
+             // Unconditional (the last stage fetches itself again): around a
+             // branch the compiler waits for the loads at the join.
++#ifdef FETCHFIRST
++            if(h==0) fetch(min(s+1,stages-1),odd); else fetch(min(s+1,stages-1),even);
++            if(h==0) store(s,even); else store(s,odd);
++            barrier();
++#else
++            if(h==0) store(s,even); else store(s,odd);
++            barrier();
+             if(h==0) fetch(min(s+1,stages-1),odd); else fetch(min(s+1,stages-1),even);
++#endif
+             [[unroll]] for(uint ks=0;ks<STAGE/16;ks++) {
+-                MAT(int8_t,gl_MatrixUseB) xb[4];
+-                [[unroll]] for(uint c=0;c<4;c++)
+-                    coopMatLoad(xb[c],activations,(wave_token+16*c)*STRIDE+ks,STRIDE,gl_CooperativeMatrixLayoutColumnMajor);
++                MAT(int8_t,gl_MatrixUseB) xb[ACC_C];
++                [[unroll]] for(uint c=0;c<ACC_C;c++) load_tokens(xb[c],wave_token+16*c,ks);
+                 [[unroll]] for(uint r=0;r<2;r++) {
+                     MAT(int8_t,gl_MatrixUseA) wa;
+-                    coopMatLoad(wa,codes,(wave_row+16*r)*STRIDE+ks,STRIDE,gl_CooperativeMatrixLayoutRowMajor);
+-                    [[unroll]] for(uint c=0;c<4;c++) sums[r][c]=coopMatMulAdd(wa,xb[c],sums[r][c]);
++                    load_rows(wa,wave_row+16*r,ks);
++                    [[unroll]] for(uint c=0;c<ACC_C;c++) sums[r][c]=coopMatMulAdd(wa,xb[c],sums[r][c]);
+                 }
+             }
+         }
+-        [[unroll]] for(uint c=0;c<4;c++) {
++        // The group's factors, read once for all of the wave's tokens.
++        vec2 f[2][8];
++        [[unroll]] for(uint r=0;r<2;r++) [[unroll]] for(uint i=0;i<8;i++) f[r][i]=factors[wave_row+16*r+2*i+lane/16];
++        [[unroll]] for(uint c=0;c<ACC_C;c++) {
+             float total=float(totals[wave_token+16*c+lane%16]);
+-            [[unroll]] for(uint r=0;r<2;r++) [[unroll]] for(uint i=0;i<8;i++) {
+-                vec2 f=factors[wave_row+16*r+2*i+lane/16];
+-                acc[r][c][i]+=f.x*float(sums[r][c][i])+f.y*total;
+-            }
++            [[unroll]] for(uint r=0;r<2;r++) [[unroll]] for(uint i=0;i<8;i++)
++                acc[r][c][i]+=f[r][i].x*float(sums[r][c][i])+f[r][i].y*total;
+         }
+     }
+     // Scale by each token's activation scale and write token-major rows.
+     float poison=expected ? 0.0 : uintBitsToFloat(0x7fc00000u);
+ #ifdef SWIGLU
+-    uint out0=row0/2+(wave/2)*16;
+-    [[unroll]] for(uint c=0;c<4;c++) {
++    uint out0=row0/2+(wave/TG)*16;
++    [[unroll]] for(uint c=0;c<ACC_C;c++) {
+         uint column=wave_token+16*c+lane%16, t=token0+column;
+         float xs=uintBitsToFloat(w[p.qx+t*blocks*10]);
+         float ss=0, peak=0;
+@@ -209,18 +294,21 @@ void main() {
+         }
+         ss+=subgroupShuffleXor(ss,16);
+         peak=max(peak,subgroupShuffleXor(peak,16));
+-        if(lane<16) partial_stats[wave/2][column]=vec2(ss,peak);
++        if(lane<16) partial_stats[wave/TG][column]=vec2(ss,peak);
+     }
+     barrier();
+     {
++        // Two row groups' 32 outputs a block: RG/2 blocks per token.
+         uint block=tid/TOKENS, column=tid%TOKENS;
+-        vec2 x=partial_stats[2*block][column], y=partial_stats[2*block+1][column];
+-        uint at=p.stats+(token0+column)*p.stats_stride+2*(row0/64+block);
+-        w[at]=floatBitsToUint(x.x+y.x);
+-        w[at+1]=floatBitsToUint(max(x.y,y.y));
++        if(block<RG/2) {
++            vec2 x=partial_stats[2*block][column], y=partial_stats[2*block+1][column];
++            uint at=p.stats+(token0+column)*p.stats_stride+2*(row0/64+block);
++            w[at]=floatBitsToUint(x.x+y.x);
++            w[at+1]=floatBitsToUint(max(x.y,y.y));
++        }
+     }
+ #else
+-    [[unroll]] for(uint c=0;c<4;c++) {
++    [[unroll]] for(uint c=0;c<ACC_C;c++) {
+         uint t=token0+wave_token+16*c+lane%16;
+         float xs=uintBitsToFloat(w[p.qx+t*blocks*10]);
+         [[unroll]] for(uint r=0;r<2;r++) [[unroll]] for(uint i=0;i<8;i++) {
+diff --git a/shaders/muse_norm_scalar.comp b/shaders/muse_norm_scalar.comp
+index e63992e..323ea13 100644
+--- a/shaders/muse_norm_scalar.comp
++++ b/shaders/muse_norm_scalar.comp
+@@ -73,11 +73,10 @@ void main() {
+     bool head=tid%32==0;
+     // Every input loads first: the residual and the next norm's weight do
+     // not wait for the branch's factor.
+-    float v[MAX_PARTS], x[MAX_PARTS], nw[MAX_PARTS];
++    float v[MAX_PARTS], x[MAX_PARTS];
+     [[unroll]] for(uint k=0;k<MAX_PARTS;k++) {
+         uint i=min(1024*k+tid,p.width-1);
+         x[k]=readf(residual+i);
+-        nw[k]=norm_weight(i);
+         if(p.branch!=0) v[k]=readf(branch+i);
+     }
+     float inv=0;
+@@ -97,10 +96,18 @@ void main() {
+         float y=x[k];
+         if(p.branch!=0) y+=v[k]*inv;
+         v[k]=y;
+-        float ss=subgroupClusteredAdd(y*y,32), peak=subgroupClusteredMax(abs(y*nw[k]),32);
++        float ss=subgroupClusteredAdd(y*y,32), peak=subgroupClusteredMax(abs(y*norm_weight(min(1024*k+tid,p.width-1))),32);
+         if(head && at<p.width) block_sum[at/32]=ss, block_peak[at/32]=peak;
+     }
+     barrier();
++    // Without qx, the unit is a residual addition: it writes the sum only.
++    if(p.qx==0) {
++        [[unroll]] for(uint k=0;k<MAX_PARTS;k++) {
++            uint i=1024*k+tid;
++            if(i<p.width) w[sum+i]=floatBitsToUint(v[k]);
++        }
++        return;
++    }
+     vec2 stats=reduce_blocks(blocks);
+     float inverse=p.eps!=0 ? inversesqrt(stats.x/float(p.width)+uintBitsToFloat(p.eps)) : 1.0;
+     float scale=half_rtne(max(inverse*stats.y/127.0,1.0/16777216.0))+poison;
+@@ -110,7 +117,7 @@ void main() {
+         // Whole Q8 blocks of 32 threads leave together.
+         if(i>=p.width) break;
+         if(p.sum!=0) w[sum+i]=floatBitsToUint(v[k]);
+-        float y=v[k]*nw[k]*inverse;
++        float y=v[k]*norm_weight(i)*inverse;
+         int code=clamp(int(roundEven(y/scale)),-127,127);
+         int total=subgroupClusteredAdd(code,32);
+         uint q=qx+(i/32)*10, bits=uint(code)&255u;
+diff --git a/shaders/muse_prompt_attention.comp b/shaders/muse_prompt_attention.comp
+index f911c2d..f316871 100644
+--- a/shaders/muse_prompt_attention.comp
++++ b/shaders/muse_prompt_attention.comp
+@@ -65,37 +65,48 @@ bool visible(uint slot,uint pos) {
+     return p.ring==0 || pos-at<p.window;
+ }
+ 
+-// The 32 channels of one key in group `part` of a full cache, as FP32,
+-// from a 4-bit group: an FP16 scale and offset, then eight codes per word.
+-void load_group(uint base,uint slot,uint kvhead,uint part,out float x[32]) {
++uint pack_halves(float a,float b) { return packFloat2x16(f16vec2(a,b)); }
++#ifdef FULL_CACHE
++#if 32*WAVES<KEYS*DIM/32*3/2
++#error a full cache needs one lane per staged group
++#endif
++// Full caches: one lane per key and group of 32 channels writes K as sixteen
++// words; one lane per pair of keys and group writes V^T, each channel's pair
++// of keys as one word. A group is an FP16 scale and offset, then eight 4-bit
++// codes per word. A lane's groups (one of K or two of V) load a chunk ahead, so that the matrix instructions of one chunk
++// cover the wait for the next. Ten words per lane stay in registers.
++void fetch_group(uint base,uint slot,uint kvhead,uint part,uint at,inout uint raw[10]) {
+     uint group=(slot*p.kvheads+kvhead)*(DIM/32)+part;
+-    uint words[5];
+-    [[unroll]] for(uint j=0;j<5;j++) words[j]=slot<=last_slot ? w[base+group*5+j] : 0u;
+-    vec2 factors=unpackHalf2x16(words[0]);
+-    [[unroll]] for(uint j=0;j<32;j++) x[j]=(float((words[1+j/8]>>(4*(j%8)))&15u)+factors.y)*factors.x;
++    [[unroll]] for(uint j=0;j<5;j++) raw[at+j]=slot<=last_slot ? w[base+group*5+j] : 0u;
+ }
+-uint pack_halves(float a,float b) { return packFloat2x16(f16vec2(a,b)); }
+-// Full caches only: one thread per key and group of 32 channels writes K as
+-// sixteen words; one thread per pair of keys and group writes V^T, each
+-// channel's pair of keys as one word.
+-void stage(uint slot0,uint kvhead) {
++void fetch(uint slot0,uint kvhead,out uint raw[10]) {
+     const uint parts=DIM/32;
+-    uint tid=gl_LocalInvocationIndex;
+-    for(uint i=tid;i<KEYS*parts+KEYS/2*parts;i+=32*WAVES) {
+-        float x[32];
+-        if(i<KEYS*parts) {
+-            uint key=i/parts, part=i%parts;
+-            load_group(p.k,slot0+key,kvhead,part,x);
+-            [[unroll]] for(uint j=0;j<16;j++) staged[key*KEY_STRIDE+part*16+j]=pack_halves(x[2*j],x[2*j+1]);
+-        } else {
+-            uint b=i-KEYS*parts, pair=b/parts, part=b%parts;
+-            float y[32];
+-            load_group(p.v,slot0+2*pair,kvhead,part,x);
+-            load_group(p.v,slot0+2*pair+1,kvhead,part,y);
+-            [[unroll]] for(uint j=0;j<32;j++) staged[VALUES+(part*32+j)*VALUE_STRIDE+pair]=pack_halves(x[j],y[j]);
+-        }
++    uint i=gl_LocalInvocationIndex;
++    [[unroll]] for(uint j=0;j<10;j++) raw[j]=0u;
++    if(i<KEYS*parts) fetch_group(p.k,slot0+i/parts,kvhead,i%parts,0,raw);
++    else if(i<KEYS*parts+KEYS/2*parts) {
++        uint b=i-KEYS*parts;
++        fetch_group(p.v,slot0+2*(b/parts),kvhead,b%parts,0,raw);
++        fetch_group(p.v,slot0+2*(b/parts)+1,kvhead,b%parts,5,raw);
+     }
+ }
++float expand(uint raw[10],uint at,vec2 factors,uint j) {
++    return (float((raw[at+1+j/8]>>(4*(j%8)))&15u)+factors.y)*factors.x;
++}
++void stage_fetched(uint raw[10]) {
++    const uint parts=DIM/32;
++    uint i=gl_LocalInvocationIndex;
++    vec2 f=unpackHalf2x16(raw[0]);
++    if(i<KEYS*parts) {
++        uint at=i/parts*KEY_STRIDE+i%parts*16;
++        [[unroll]] for(uint j=0;j<16;j++) staged[at+j]=pack_halves(expand(raw,0,f,2*j),expand(raw,0,f,2*j+1));
++    } else if(i<KEYS*parts+KEYS/2*parts) {
++        uint b=i-KEYS*parts, pair=b/parts, part=b%parts;
++        vec2 g=unpackHalf2x16(raw[5]);
++        [[unroll]] for(uint j=0;j<32;j++) staged[VALUES+(part*32+j)*VALUE_STRIDE+pair]=pack_halves(expand(raw,0,f,j),expand(raw,5,g,j));
++    }
++}
++#endif
+ 
+ // Sliding-window rings already hold FP16 in tile order: a key's channels
+ // are contiguous, and so are a value block's sixteen slots per channel. One
+@@ -212,6 +223,10 @@ void main() {
+     float mx=-1.0/0.0, sum=0;
+     MAT(float,gl_MatrixUseAccumulator) acc[8];
+     [[unroll]] for(uint d=0;d<8;d++) acc[d]=MAT(float,gl_MatrixUseAccumulator)(0.0);
++#ifdef FULL_CACHE
++    uint fetched[10];
++    fetch(begin,kvhead,fetched);
++#endif
+     for(uint chunk=begin;chunk<end;chunk+=KEYS) {
+         // Skip ring chunks outside every row's window. Rows see positions
+         // in (bottom - window, top]; the result is the same for all lanes.
+@@ -230,7 +245,8 @@ void main() {
+         }
+         barrier();
+ #ifdef FULL_CACHE
+-        stage(chunk,kvhead);
++        stage_fetched(fetched);
++        if(chunk+KEYS<end) fetch(chunk+KEYS,kvhead,fetched);
+ #else
+         copy_ring(chunk,kvhead);
+ #endif
+diff --git a/src/compute.c b/src/compute.c
+index 1e6c532..e8f01ca 100644
+--- a/src/compute.c
++++ b/src/compute.c
+@@ -281,6 +281,30 @@ int citri_vram_available(int gpu_index, uint64_t *bytes, char error[VK_MAX_PHYSI
+     return rc;
+ }
+ 
++// The Vulkan driver of the GPU citri_create would select: its VkDriverId
++// and driverVersion (for Mesa, VK_MAKE_API_VERSION(0, major, minor, patch)).
++int citri_driver(int gpu_index, uint32_t *driver_id, uint32_t *version, char error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128]) {
++    error[0] = 0;
++    *driver_id = *version = 0;
++    VkInstance instance;
++    VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
++    VkInstanceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
++    VkResult rc = vkCreateInstance(&info, NULL, &instance);
++    if (rc != VK_SUCCESS) return rc;
++    VkPhysicalDevice gpu;
++    VkPhysicalDeviceProperties props;
++    rc = select_gpu(instance, gpu_index, &gpu, &props, error);
++    if (rc == VK_SUCCESS) {
++        VkPhysicalDeviceDriverProperties driver = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
++        VkPhysicalDeviceProperties2 props2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &driver};
++        vkGetPhysicalDeviceProperties2(gpu, &props2);
++        *driver_id = driver.driverID;
++        *version = props2.properties.driverVersion;
++    }
++    vkDestroyInstance(instance, NULL);
++    return rc;
++}
++
+ int citri_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length, Compute *parent, int gpu_index, char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128], int profile_decode, uint32_t host_table_bytes, uint32_t shared_buffers, uint32_t workspace_bytes) {
+     device_error[0] = 0;
+     Compute *c = calloc(1, sizeof(*c));
+diff --git a/src/compute.h b/src/compute.h
+index 375d293..353438e 100644
+--- a/src/compute.h
++++ b/src/compute.h
+@@ -4,6 +4,7 @@
+ typedef struct Compute Compute;
+ typedef struct CitriRegion CitriRegion;
+ int citri_vram_available(int gpu_index, uint64_t *bytes, char error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128]);
++int citri_driver(int gpu_index, uint32_t *driver_id, uint32_t *version, char error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128]);
+ int citri_region_create(Compute *c, uint64_t bytes, CitriRegion **out);
+ void citri_region_free(CitriRegion *r);
+ int citri_region_release(CitriRegion *r);

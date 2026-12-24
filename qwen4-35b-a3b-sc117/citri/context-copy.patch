@@ -1,0 +1,124 @@
+diff --git a/lib/citri/engine/qwen4/rx7900xtx/dflash2.rb b/lib/citri/engine/qwen4/rx7900xtx/dflash2.rb
+index 011842a..c819514 100644
+--- a/lib/citri/engine/qwen4/rx7900xtx/dflash2.rb
++++ b/lib/citri/engine/qwen4/rx7900xtx/dflash2.rb
+@@ -100,12 +100,74 @@ class Citri::Engine::Qwen4::RX7900XTX
+       def relative(n) = @unit ? cost(n) : RELATIVE_COST.fetch(n)
+     end
+ 
+-    def self.decode(v, handle, vocab, anchor, limit, capacity, width, sampling, rng, draft_rng, confidence, adaptive)
++    # Proposals copied from the context, for output that repeats it: an edited
++    # file, a quoted passage, a repeated command. Such a round skips the drafter.
++    # Every eighth position is indexed by the eight tokens before it, which is
++    # enough to find every repeat of MATCH tokens.
++    class ContextCopy
++      GRAM = 8
++      MATCH = 16
++      MATCH_AFTER_MISS = 24
++      SHORTEST = 4 # fewer proposals than this are left to the drafter
++      REACH = 65_536 # prompt tokens searched, so that indexing stays short
++
++      def initialize(ids)
++        ids = ids.last(REACH)
++        @tokens = ids.pack('L*')
++        @size = ids.size
++        @index = {}
++        @match = MATCH
++        GRAM.step(@size,GRAM) { |stop| index(stop) }
++      end
++
++      def <<(id)
++        @tokens << [id].pack('L')
++        @size += 1
++        index(@size) if (@size % GRAM).zero?
++        self
++      end
++
++      def propose(limit)
++        GRAM.times do |shift|
++          stop = @size-shift
++          break if stop < GRAM
++          source = @index[gram(stop)]
++          # At shift zero the index holds the end of the text itself.
++          source = @previous if source == stop
++          next unless source
++          from = source+shift
++          next if from >= @size || !matches?(from)
++          count = [limit,@size-from].min
++          return @tokens.byteslice(from*4,count*4).unpack('L*') if count >= SHORTEST
++        end
++        nil
++      end
++
++      def observe(accepted) = @match = accepted < SHORTEST ? MATCH_AFTER_MISS : MATCH
++
++      private
++
++      def index(stop)
++        key = gram(stop)
++        @previous = @index[key]
++        @index[key] = stop
++      end
++
++      def gram(stop) = @tokens.byteslice((stop-GRAM)*4,GRAM*4)
++
++      def matches?(from)
++        from >= @match &&
++          @tokens.byteslice((from-@match)*4,@match*4) == @tokens.byteslice((@size-@match)*4,@match*4)
++      end
++    end
++
++    def self.decode(v, handle, vocab, anchor, limit, capacity, width, sampling, rng, draft_rng, confidence, adaptive, copy: nil)
+       rounds = emitted = proposed = accepted = 0
+       elapsed = Hash.new(0.0)
+       emit = lambda do |id|
+         break false if Vocab.eog?(vocab,id)
+         yield id
++        copy << id if copy
+         emitted += 1
+         emitted<limit
+       end
+@@ -122,7 +184,14 @@ class Citri::Engine::Qwen4::RX7900XTX
+         end
+         t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+         round_start = t if adaptive
+-        proposals = DFlash2.propose(handle,pos,anchor,width,sampling,draft_rng,confidence,adaptive)
++        copied = copy&.propose(width-1)
++        if copied
++          # The next verification overwrites the features this still has to read.
++          handle.flush_injection
++          proposals = copied.map { |id| [id,{id=>1.0}] }
++        else
++          proposals = DFlash2.propose(handle,pos,anchor,width,sampling,draft_rng,confidence,adaptive)
++        end
+         elapsed[:inject_and_draft] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
+         t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+         block = [anchor]+proposals.map(&:first)
+@@ -133,7 +202,11 @@ class Citri::Engine::Qwen4::RX7900XTX
+         v.commit(1+good,defer:true)
+         handle.inject(pos,1+good,defer:true)
+         elapsed[:commit] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
+-        adaptive.observe(good,Process.clock_gettime(Process::CLOCK_MONOTONIC)-round_start) if adaptive
++        if copied
++          copy.observe(good)
++        elsif adaptive
++          adaptive.observe(good,Process.clock_gettime(Process::CLOCK_MONOTONIC)-round_start)
++        end
+         rounds += 1
+         accepted += good
+         proposed += proposals.size
+diff --git a/lib/citri/engine/qwen4/rx7900xtx/prompt_cache.rb b/lib/citri/engine/qwen4/rx7900xtx/prompt_cache.rb
+index 925a013..abdd001 100644
+--- a/lib/citri/engine/qwen4/rx7900xtx/prompt_cache.rb
++++ b/lib/citri/engine/qwen4/rx7900xtx/prompt_cache.rb
+@@ -88,8 +88,9 @@ class Citri::Engine::Qwen4::RX7900XTX
+       timings&.finish_prompt
+       if @drafter
+         adaptive = sampling.greedy_throughout? ? DFlash2::AdaptiveWindow.new : DFlash2::SampledWindow.new
++        copy = DFlash2::ContextCopy.new(ids) unless ENV['CITRI_CONTEXT_COPY'] == '0'
+         _,_,drafted,accepted, = DFlash2.decode(@target,@drafter,@vocab,token,limit,@capacity,8,sampling,rng,
+-                                               Random.new(seed ^ 0x85ebca6b),0.35,adaptive,&emit)
++                                               Random.new(seed ^ 0x85ebca6b),0.35,adaptive,copy: copy,&emit)
+         timings&.record_drafts(drafted,accepted)
+       else
+         limit.times do |i|

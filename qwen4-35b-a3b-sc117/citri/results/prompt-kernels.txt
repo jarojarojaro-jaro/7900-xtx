@@ -1,0 +1,14 @@
+k385: prefill 32750 tokens at batch 4096 in 7.650 s (4281.3 tokens/s), including 0.018 s drafter injection
+k385: prefill 32750 tokens at batch 4096 in 7.659 s (4276.1 tokens/s), including 0.018 s drafter injection
+k385: prefill 127975 tokens at batch 4096 in 29.461 s (4343.9 tokens/s), including 0.019 s drafter injection
+k385: prefill 127975 tokens at batch 4096 in 29.486 s (4340.2 tokens/s), including 0.018 s drafter injection
+k390: prefill 32750 tokens at batch 4096 in 6.780 s (4830.1 tokens/s), including 0.019 s drafter injection
+k390: prefill 32750 tokens at batch 4096 in 6.766 s (4840.4 tokens/s), including 0.018 s drafter injection
+k390: prefill 127975 tokens at batch 4096 in 25.958 s (4930.1 tokens/s), including 0.019 s drafter injection
+k390: prefill 127975 tokens at batch 4096 in 25.885 s (4944.0 tokens/s), including 0.018 s drafter injection
+k396: prefill 439976 tokens at batch 4096 in 93.675 s (4696.8 tokens/s), including 0.018 s drafter injection
+k396: prefill 439976 tokens at batch 4096 in 93.720 s (4694.6 tokens/s), including 0.019 s drafter injection
+k406 (now): prefill 32750 tokens at batch 4096 in 6.654 s (4921.8 tokens/s), including 0.019 s drafter injection
+k406 (now): prefill 32750 tokens at batch 4096 in 6.671 s (4909.3 tokens/s), including 0.020 s drafter injection
+k406 (now): prefill 127975 tokens at batch 4096 in 25.469 s (5024.8 tokens/s), including 0.018 s drafter injection
+k406 (now): prefill 127975 tokens at batch 4096 in 25.446 s (5029.3 tokens/s), including 0.018 s drafter injection
