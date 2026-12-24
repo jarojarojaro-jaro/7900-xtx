@@ -4,7 +4,7 @@ Our best setup for each model on one stock **RX 7900 XTX · 24 GB · Linux**. No
 
 | Model | Code, tok/s | Prose, tok/s | Reading a 30K prompt, tok/s | Context | Peak VRAM |
 |---|---:|---:|---:|---:|---:|
-| **[Qwen4 35B](qwen4-35b-a3b-sc117/citri/)** | **398** | **242** | 4,825 | 450K | 19.1 GiB |
+| **[Qwen4 35B](qwen4-35b-a3b-sc117/citri/)** | **399** | **239** | 4,963 | 450K | 19.1 GiB |
 | **[Muse Glimmer 1.5 30B](muse-glimmer-1.5-30b/)** | **217** | **114** | 1,176 | 500K | 23.3 GiB |
 | **[Qwen3.8 27B](qwen3.8-27b/)** | **168** | **103** | 872 | 262K | 22.8 GiB |
 | **[Inkling 2 Mini](inkling-2-mini/)** | 161 ¹ | | 2,083 ¹ | 697K | 24.0 GiB |

@@ -12,3 +12,9 @@ k406 (now): prefill 32750 tokens at batch 4096 in 6.654 s (4921.8 tokens/s), inc
 k406 (now): prefill 32750 tokens at batch 4096 in 6.671 s (4909.3 tokens/s), including 0.020 s drafter injection
 k406 (now): prefill 127975 tokens at batch 4096 in 25.469 s (5024.8 tokens/s), including 0.018 s drafter injection
 k406 (now): prefill 127975 tokens at batch 4096 in 25.446 s (5029.3 tokens/s), including 0.018 s drafter injection
+k405: prefill 32750 tokens at batch 4096 in 6.514 s (5027.4 tokens/s), including 0.020 s drafter injection
+k405: prefill 32750 tokens at batch 4096 in 6.511 s (5030.1 tokens/s), including 0.021 s drafter injection
+k405: prefill 127975 tokens at batch 4096 in 24.883 s (5143.1 tokens/s), including 0.019 s drafter injection
+k405: prefill 127975 tokens at batch 4096 in 24.867 s (5146.4 tokens/s), including 0.019 s drafter injection
+k405: prefill 439976 tokens at batch 4096 in 90.076 s (4884.5 tokens/s), including 0.018 s drafter injection
+k405: prefill 439976 tokens at batch 4096 in 90.065 s (4885.1 tokens/s), including 0.018 s drafter injection

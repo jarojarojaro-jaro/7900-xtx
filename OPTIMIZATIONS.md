@@ -12,7 +12,7 @@ Each row was measured on its own, before and after that one change. The rows do 
 | Vulkan engine instead of HIP | An engine written for this model and card, ported to our weights | **+59%** | decode, T=0, 140.0 → 222.6 | [0002](qwen4-35b-a3b-sc117/patches/0002-Support-SC117-quants-IQ3_S-IQ3_XXS-IQ2_S-IQ2_XS-IQ2_.patch), [0003](qwen4-35b-a3b-sc117/patches/0003-Add-LDS-LUT-mvr_iq-routed-expert-kernels-untiered-VR.patch) |
 | Drafting 7 tokens ahead | DFlash2 proposes up to 7 tokens, MTP up to 3 | **+29%** | code, T=0, 299.9 → 386.3 (Polish gets slower) | [citri](qwen4-35b-a3b-sc117/citri/) |
 | One-pass block selection | A sample guesses the cutoff, one read collects candidates, their count proves the guess | **+13.5%** | reading 440K tokens, 126.1 → 111.1 s, same state checksums | [block-cutoff.patch](qwen4-35b-a3b-sc117/citri/block-cutoff.patch) |
-| Prompt kernels rebuilt | The recurrence reads each key once for 8 channels instead of 2, the stream mixer works in cache-sized windows, convolutions, packing and small matrices run in tiles | **+15.8%** | reading 128K tokens, 4,342 → 5,027 tok/s; +15% at 32K; loss on real text within noise | [prompt-kernels.patch](qwen4-35b-a3b-sc117/citri/prompt-kernels.patch) |
+| Prompt kernels rebuilt | The recurrence runs in blocks of 16 tokens on the matrix units, the stream mixer works in cache-sized windows, convolutions, packing and small matrices run in tiles | **+18.5%** | reading 128K tokens, 4,342 → 5,145 tok/s; +17.5% at 32K, +18% at 440K; loss on real text within noise | [prompt-kernels.patch](qwen4-35b-a3b-sc117/citri/prompt-kernels.patch) |
 | Copying from the chat | When the answer repeats earlier text, the next tokens come from there and the drafter rests | **+13%** | editing a file, T=0, 571 → 646 tok/s; other tasks unchanged | [context-copy.patch](qwen4-35b-a3b-sc117/citri/context-copy.patch) |
 | Drafting only what pays off | When sampling, one more draft token only if it is worth its time | **+12%** | decode, T=0.7, 279 → 313 | [sampled-window.patch](qwen4-35b-a3b-sc117/citri/sampled-window.patch) |
 | Kernels reshaped for this model | Workgroup shapes for 4 columns, shared weight reads, wider mixer groups, mapped n-gram table | **+7%** | decode, T=0, 243.2 → 259.2 | [0016](qwen4-35b-a3b-sc117/patches/0016-Populate-n-gram-table-and-profile-4-columns.patch), [0019](qwen4-35b-a3b-sc117/patches/0019-S6-share-adjacent-IQ3_S-expert-reads-and-mix-8-posit.patch) |
@@ -46,7 +46,7 @@ The engines are not written from scratch: each folder names the project it build
 
 | Average tok/s, before → now | Code | English prose | Reading a 30K prompt | Window |
 |---|---:|---:|---:|---:|
-| [Qwen4 35B](qwen4-35b-a3b-sc117/citri/) | 300 → **398** (+33%) | 215 → **242** (+13%) | 4,215 → **4,825** (+14%) | 450K |
+| [Qwen4 35B](qwen4-35b-a3b-sc117/citri/) | 300 → **399** (+33%) | 215 → **239** (+11%) | 4,215 → **4,963** (+18%) | 450K |
 | [Muse Glimmer 1.5 30B](muse-glimmer-1.5-30b/) | 114 → **217** (+90%) | 63 → **114** (+81%) | 758 → **1,176** (+55%) | 500K |
 
 24 December 2026 for the current setups, stock card, one user, T=0. **Before** is what we showed last for each model: the [Vulkan + MTP setup](qwen4-35b-a3b-sc117/README.md) for Qwen4, first posted on 12 December, and our [HIP setup](muse-glimmer-1.5-30b/README.md#hip-with-q8_0-kv) for Glimmer from 19 and 20 December. Both were measured again on 22 December on the same tasks as the new setups, so these averages differ from the headline numbers we posted back then (254 tok/s for Qwen4, 135 on Python for Glimmer).
@@ -56,8 +56,8 @@ Code is seven tasks (Python, Rust, Java, JSON and a file edit), prose is three. 
 | Long context and waiting, before → now | Qwen4 35B | Muse Glimmer 1.5 30B |
 |---|---:|---:|
 | Decode with a long history, code and English | 227 → **255** tok/s at 440K | 61 → **94** tok/s at 119K |
-| Reading a long prompt | 3,934 → **4,696** tok/s at 440K | 631 → **1,003** tok/s at 119K |
-| First token, new 30K prompt | 7.3 → **6.9** s | 40.0 → **25.9** s |
+| Reading a long prompt | 3,934 → **4,885** tok/s at 440K | 631 → **1,003** tok/s at 119K |
+| First token, new 30K prompt | 7.3 → **6.6** s | 40.0 → **25.9** s |
 | First token, next question on the same text | 1.37 → **0.55** s at 440K | **0.34** → 0.58 s at 30K |
 
 One run per length. The reading rates and the first token of a new prompt are from 24 December, the other two rows from 22 December, before the latest changes to both models. The 440K reading rates come from each engine's own timer, everything else from the same client. For Qwen4 the 30K row is 32.8K tokens, 2K of them cached in the old setup.

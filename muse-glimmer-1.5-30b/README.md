@@ -11,6 +11,14 @@
 
 **Custom inference setup by Enigma LABZ, built on [Citri](https://github.com/kazuho/citri-museglimmer15-rx7900xtx) by Kazuho Oku**, who wrote the Vulkan engine and its DFlash2 decoding (MIT). Both setups use the same [Unsloth UD-Q4_K_XL and DFlash2 Q4_K_M files](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/tree/2f2d818a542e31d00203291df69713c8fbbf11bf). **The KV formats differ**: Citri keeps 16-bit KV in 39 sliding layers and 4-bit KV in 13 full-attention layers, so the answers differ too. If you require Q8_0 KV, keep [HIP](#hip-with-q8_0-kv).
 
+| Our first test of 19 December, T=0 | Then, HIP | Now |
+|---|---:|---:|
+| Python / technical text, visible tok/s | 134.9 / 77.6 | **266.7 / 129.0** |
+| Reading 8K / 34K / 118K tokens, tok/s | 801 / 761 / 637 | **1,268 / 1,180 / 1,012** |
+| Peak VRAM | **20.8 GiB** | 23.3 GiB |
+
+Same prompts and [`bench.py`](bench.py), 24 December, [raw rows](19-dec-test-now.jsonl).
+
 ## What we changed
 
 * **Reading prompts, +21% at 30K and +16% at 119K** over our Citri build from 20 December. Attention used to be split across the whole 500K window, even the empty part. Now the splits follow the prompt. The prompt batch also grew from 512 to 1,024 tokens.

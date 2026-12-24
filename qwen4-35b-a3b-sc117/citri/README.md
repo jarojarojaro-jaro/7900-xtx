@@ -2,9 +2,9 @@
 
 | Average tok/s | HIP, 11 Dec | [MTP](../README.md) | This setup |
 |---|---:|---:|---:|
-| **Code** | 155 | 300 | **398** |
-| **English prose** | 114 | 215 | **242** |
-| **Reading a 32.8K-token prompt** | 1,911 | 4,215 | **4,825** |
+| **Code** | 155 | 300 | **399** |
+| **English prose** | 114 | 215 | **239** |
+| **Reading a 32.8K-token prompt** | 1,911 | 4,215 | **4,963** |
 
 24 December 2026 for this setup, the others 22 December. T=0, one user. Code is seven tasks (Python, Rust, Java, JSON and a file edit), prose is three, up to 400 tokens each, server-side rates weighted by tokens. The HIP column is our tuned llama.cpp build with MTP drafts and Q4_0 KV, one run. All three use the same SC117 model file and a 450,560-token window. The MTP prefill run had 2K of the 32.8K tokens cached.
 
@@ -36,12 +36,22 @@ One run per length, before [`block-cutoff.patch`](block-cutoff.patch) and everyt
 
 **Pick this one** for coding, structured output, edits and long sessions. **Pick [MTP](../README.md)** for Polish and other languages the drafter does not know well.
 
+| Our [first test](../README.md) of 12 December, T=0 | Then, MTP | Now |
+|---|---:|---:|
+| Decode, median of four prompts, tok/s | 254.7 | **311.2** |
+| Python / English technical text, tok/s | 264.1 / 245.4 | **326.9 / 295.4** |
+| Editing a file, tok/s | 350.4 | **627.6** |
+| Reading 128K / 440K tokens, tok/s | 4,233 / 3,941 | **5,052 / 4,806** |
+| Polish / 128 tokens after 440K, tok/s | **172 / 231.7** | 137.6 / 176.2 |
+
+Same script and prompts, 24 December, [raw lines](results/12-dec-test-now.txt).
+
 ## What we changed
 
 * **Better drafting at any temperature.** Citri chooses how many tokens to draft by their expected value only when decoding greedily. At other temperatures it drafted almost the full window every time and threw most of it away. [`sampled-window.patch`](sampled-window.patch) decides token by token whether one more is worth its time, and learns from what the current text accepts. In a paired test against unpatched Citri: **279 → 313 tok/s at T=0.7 (+12%)** and **282 → 314 at T=1.0 (+11%)**, Polish excluded. The output distribution stays the target model's: the rule sees only tokens already drawn, and [a statistical test](sampled_window_test.rb) checks it.
 * **Reading very long prompts, +13.5% at 440K.** Qwen4's sparse attention picks 512 of up to 112,640 blocks for every token. The original shader reads all scores four times. [`block-cutoff.patch`](block-cutoff.patch) guesses a cutoff from a sample, collects candidates in one read, and falls back to the original method whenever the count does not prove the guess safe. The result is exact: after 440K tokens the whole model state has the same checksums. No change at 32K and below.
 * **Reading prompts of any length, +5%.** The five matrix shaders used to wait for weights between two barriers. [`load-ahead.patch`](load-ahead.patch) requests the next weights and inputs before multiplying the current ones, and spaces the rows in shared memory 34 words apart instead of 36. 32K: 4,050 → 4,246 tok/s, 128K: 4,111 → 4,314, 440K: 3,941 → 4,127 ([log](results/load-ahead.txt)). The model state after 128K tokens has the same checksums.
-* **Reading prompts, another +15%.** [`prompt-kernels.patch`](prompt-kernels.patch) rebuilds most of what is not a big matrix. The recurrent layers read every key and query once for eight channels instead of once for two: 19.6 → 11.5 µs per token. The four-stream mixer runs in windows of 1,024 tokens that fit the card's 96 MB cache: 13.6 → 8.2 µs. Causal convolutions, the small BF16 matrices and the shared expert run in tiles, expert outputs travel in FP16, and small steps no longer start a workgroup for every 32 values. The 440K prompt went from 111 to 94 s before that last step. Cold prompts: 32K 4,279 → 4,915 tok/s, 128K 4,342 → 5,027 ([log](results/prompt-kernels.txt)). The last bits change, so we compared the loss on 3,840 tokens of real text after long prompts: +0.0010 ± 0.0013, the same as changing the batch size (+0.0008 ± 0.0012).
+* **Reading prompts, another +18%.** [`prompt-kernels.patch`](prompt-kernels.patch) rebuilds most of what is not a big matrix. The recurrent layers used to go token by token. Sixteen tokens now form one small triangular system, and its products run on the matrix units: 19.6 → 6.9 µs per token. The four-stream mixer runs in windows of 1,024 tokens that fit the card's 96 MB cache: 13.6 → 8.2 µs. Causal convolutions, the small BF16 matrices and the shared expert run in tiles, expert outputs travel in FP16, and small steps no longer start a workgroup for every 32 values. The 440K prompt went from 111 to 90 s. Cold prompts: 32K 4,279 → 5,029 tok/s, 128K 4,342 → 5,145, 440K 4,127 → 4,885 ([log](results/prompt-kernels.txt)). The last bits change, so we compared the loss on 3,840 tokens of real text after long prompts: −0.0008 ± 0.0012, no larger than changing the batch size (+0.0008 ± 0.0012).
 * **Rewriting a file, +13%.** When the answer repeats at least 16 tokens from the chat, [`context-copy.patch`](context-copy.patch) takes the next ones from there and skips the drafter. The model still checks every token. Three alternating pairs at T=0: file edit 571 → 646 tok/s, everything else within ±1.1%. [Test](context_copy_test.rb). `CITRI_CONTEXT_COPY=0` turns it off.
 * **Going back to a long chat.** [`live-fork.patch`](live-fork.patch) keeps the original conversation in system RAM when you edit a message or ask a side question. Returning to a 121K-token chat took 0.8 s, against 30 s for reading it again.
 * **Our weights.** Two small patches let the engine use Unsloth's n-gram table from the main setup, so you download it once.

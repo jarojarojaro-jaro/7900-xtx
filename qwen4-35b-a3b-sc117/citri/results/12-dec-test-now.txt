@@ -1,0 +1,15 @@
+SHORT T=0.0 code: 327.0 t/s (tok=300, chunks=300, ttft=7048ms, srv 326.9 t/s, pwr=184W) md5=bccb35ca039122e32027ab7f8eeb80ce
+SHORT T=0.0 tech: 295.5 t/s (tok=300, chunks=291, ttft=198ms, srv 295.4 t/s, pwr=188W) md5=76ea8ee4da16209997207598ccba53fe
+SHORT T=0.0 pl: 137.6 t/s (tok=300, chunks=300, ttft=235ms, srv 137.6 t/s, pwr=191W) md5=7d59c2d9b0136704db29b78eddf0fee6
+SHORT T=0.0 json: 472.2 t/s (tok=300, chunks=300, ttft=216ms, srv 472.1 t/s, pwr=184W) md5=5e43355cad7b25d2ad4c89910e1a85ab
+SHORT T=0.0 median: 311.2 (srv 311.2) t/s, ttft=225ms, pwr=188W (0.60J/t, 1.65t/s/W)
+SHORT T=0.7 code: 327.1 t/s (tok=300, chunks=300, ttft=7160ms, srv 327.1 t/s, pwr=190W) md5=5b89fa95f803bcf1080e6fea09495074
+SHORT T=0.7 tech: 279.1 t/s (tok=300, chunks=295, ttft=117ms, srv 279.1 t/s, pwr=188W) md5=0b9cab4d4185b2d5f9287c62cc4ba2ab
+SHORT T=0.7 pl: 152.5 t/s (tok=300, chunks=300, ttft=180ms, srv 152.5 t/s, pwr=186W) md5=d7aa29d1433179bd5bd7dc79e5f2d9d1
+SHORT T=0.7 json: 483.1 t/s (tok=300, chunks=300, ttft=137ms, srv 483.1 t/s, pwr=195W) md5=6325830e0cf497509f1674f70c9bf621
+SHORT T=0.7 median: 303.1 (srv 303.1) t/s, ttft=158ms, pwr=188W (0.62J/t, 1.61t/s/W)
+MID8K: prompt_tok=8195 comp_tok=16 wall=8.60s ttft=8505ms prefill=963.5 (srv 5073.0) t/s decode=163.7 (srv 158.4) t/s pwr=168W (1.03J/t, 0.97t/s/W) md5=66adcc706b4bfdda0d6733fbdc2d022a
+MID32K: prompt_tok=32774 comp_tok=16 wall=6.46s ttft=6388ms prefill=5130.4 (srv 5169.4) t/s decode=201.7 (srv 192.3) t/s pwr=95W (0.47J/t, 2.12t/s/W) md5=446fe0f6523ce80e5b60f69459bec714
+LONG128K: prompt_tok=127999 comp_tok=128 wall=26.02s ttft=25448ms prefill=5029.9 (srv 5052.3) t/s decode=221.9 (srv 219.2) t/s pwr=181W (0.82J/t, 1.23t/s/W) md5=006818b086d3794efa3769cdcc147309
+EDIT: prompt_tok=1420 comp_tok=512 wall=1.31s ttft=498ms prefill=2854.0 (srv 3050.2) t/s decode=627.8 (srv 627.6) t/s pwr=193W (0.31J/t, 3.25t/s/W) md5=f6a821cb8b4295df59e4a13cc61fcc8a
+FILL: prompt_tok=440000 comp_tok=128 wall=99.41s ttft=98710ms prefill=4457.5 (srv 4805.5) t/s decode=180.5 (srv 176.2) t/s pwr=180W (1.00J/t, 1.00t/s/W) md5=1a73c57aa0b32febdba557f32a466e9f
