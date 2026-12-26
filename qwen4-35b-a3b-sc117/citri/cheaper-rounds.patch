@@ -1,0 +1,830 @@
+Cheaper rounds: verification and drafting for Qwen4 on the RX 7900 XTX.
+Applies after poll-short-runs.patch and before system-checkpoint.patch.
+
+* One projection shader for each verification width from 2 to 8 rows.
+* Two to four waves per row for projections with up to 260 rows.
+* Attention and n-gram ops without dependencies between them run without
+  barriers, and temporaries of such a group never share memory.
+* Each small op has a pipeline of its own, in the model and in the drafter.
+* The drafter scores the 98,304 most frequent token IDs, and all of them
+  while the answer uses rarer ones.
+
+diff --git a/ext/citri/engine/qwen4/rx7900xtx/shaders.mk b/ext/citri/engine/qwen4/rx7900xtx/shaders.mk
+index f4592fc..dab3098 100644
+--- a/ext/citri/engine/qwen4/rx7900xtx/shaders.mk
++++ b/ext/citri/engine/qwen4/rx7900xtx/shaders.mk
+@@ -37,14 +37,16 @@ all: build/attention_tile_prompt.spv build/prepare_prompt.spv
+ build/%_prompt.spv: shaders/%.comp shaders/token_dispatch.glsl | build
+ 	glslc --target-env=vulkan1.3 -DPROMPT -O $< -o $@
+ 
+-all: build/tile_prompt.spv build/qwen4_verify2.spv build/qwen4_verify4.spv build/qwen4_verify_partial.spv
++all: build/tile_prompt.spv $(foreach n,2 3 4 5 6 7,build/qwen4_verify$(n).spv)
+ 
+-build/qwen4_verify_partial.spv: shaders/tile_matvec.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
+-	glslc --target-env=vulkan1.3 -DTOKEN_TILE=8 -DPARTIAL_WINDOW -O $< -o $@
+-
+-build/qwen4_verify2.spv build/qwen4_verify4.spv: build/qwen4_verify%.spv: shaders/tile_matvec.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
++$(foreach n,2 3 4 5 6 7,build/qwen4_verify$(n).spv): build/qwen4_verify%.spv: shaders/tile_matvec.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
+ 	glslc --target-env=vulkan1.3 -DTOKEN_TILE=$* -O $< -o $@
+ 
++SPLIT_VERIFY = $(foreach n,2 3 4 5 6 7 8,qwen4_split2_verify$(n) qwen4_split4_verify$(n))
++all: $(addprefix build/,$(addsuffix .spv,$(SPLIT_VERIFY)))
++$(addprefix build/,$(addsuffix .spv,$(SPLIT_VERIFY))): build/qwen4_split%.spv: shaders/qwen4_verify_split.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
++	glslc --target-env=vulkan1.3 -DSPLIT=$(word 1,$(subst _verify, ,$*)) -DTOKEN_TILE=$(word 2,$(subst _verify, ,$*)) -O $< -o $@
++
+ build/tile_prompt.spv: shaders/tile_matvec.comp | build
+ 	glslc --target-env=vulkan1.3 -DTOKEN_TILE=8 -O $< -o $@
+ 
+@@ -246,7 +248,7 @@ WORKSPACE_SHADERS = $(SELECT_STAGES) attention_tile attention_tile_prompt attent
+     qwen4_delta_prompt qwen4_delta_wave qwen4_router8_prompt qwen4_segment_prompt qwen4_router_prompt qwen4_transpose_input \
+     qwen4_half_planes_prompt qwen4_pool_prompt qwen4_scores_prompt qwen4_scores_short qwen4_scores_matrix qwen4_cutoff_prompt qwen4_sparse_qk \
+     qwen4_sparse_value qwen4_sparse_end qwen4_sparse_matrix qwen4_sparse_gated qwen4_sparse_matrix_end qwen4_mixer_down qwen4_recurrent_pack qwen4_dense_wmma qwen4_backbone_wmma qwen4_hc_wmma qwen4_small_wmma qwen4_half_wmma qwen4_ffn_wmma qwen4_conv_prompt qwen4_ple_prompt qwen4_ple_commit qwen4_expert_sum qwen4_pack_q8 qwen4_combine qwen4_delta_coefficients qwen4_down_wmma qwen4_mixer_low qwen4_half128_wmma qwen4_delta_block qwen4_delta_rows qwen4_routed_wmma $(VERIFY_FFN) qwen4_ffn_input qwen4_ffn_gate qwen4_ffn_down qwen4_norm_decode qwen4_norm_scalar qwen4_delta_scalar \
+-    qwen4_verify_delta qwen4_delta_commit qwen4_attention_prompt qwen4_verify_partial qwen4_verify4 qwen4_verify2 qwen4_expert_prompt qwen4_expert_tile4 qwen4_expert_tile16 \
++    qwen4_verify_delta qwen4_delta_commit qwen4_attention_prompt $(SPLIT_VERIFY) qwen4_verify7 qwen4_verify6 qwen4_verify5 qwen4_verify4 qwen4_verify3 qwen4_verify2 qwen4_expert_prompt qwen4_expert_tile4 qwen4_expert_tile16 \
+     qwen4_mix_q8 qwen4_cutoff qwen4_iq4_matrix_prompt qwen4_q8_matrix_prompt qwen4_routed16_prompt qwen4_projection32_prompt
+ all: $(addprefix build/workspace/,$(addsuffix .spv,$(WORKSPACE_SHADERS)))
+ 
+diff --git a/lib/citri/engine/qwen4/rx7900xtx/dflash2.rb b/lib/citri/engine/qwen4/rx7900xtx/dflash2.rb
+index 2aeef48..57283ae 100644
+--- a/lib/citri/engine/qwen4/rx7900xtx/dflash2.rb
++++ b/lib/citri/engine/qwen4/rx7900xtx/dflash2.rb
+@@ -164,9 +164,11 @@ class Citri::Engine::Qwen4::RX7900XTX
+     def self.decode(v, handle, vocab, anchor, limit, capacity, width, sampling, rng, draft_rng, confidence, adaptive, copy: nil)
+       rounds = emitted = proposed = accepted = 0
+       elapsed = Hash.new(0.0)
++      rare = 0.0 # recent share of tokens that a forecast of the common IDs cannot propose
+       emit = lambda do |id|
+         break false if Vocab.eog?(vocab,id)
+         yield id
++        rare += 0.03*((id < DraftGraph::COMMON_IDS ? 0 : 1)-rare)
+         copy << id if copy
+         emitted += 1
+         emitted<limit
+@@ -190,7 +192,7 @@ class Citri::Engine::Qwen4::RX7900XTX
+           handle.flush_injection
+           proposals = copied.map { |id| [id,{id=>1.0}] }
+         else
+-          proposals = DFlash2.propose(handle,pos,anchor,width,sampling,draft_rng,confidence,adaptive)
++          proposals = DFlash2.propose(handle,pos,anchor,width,sampling,draft_rng,confidence,adaptive,all_ids: rare > 0.03)
+         end
+         elapsed[:inject_and_draft] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
+         t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+@@ -217,8 +219,8 @@ class Citri::Engine::Qwen4::RX7900XTX
+       [rounds,emitted,proposed,accepted,elapsed]
+     end
+ 
+-    def self.propose(handle,pos,anchor,width,sampling,rng,min_confidence,adaptive=nil)
+-      raw = handle.lattice(pos,anchor)
++    def self.propose(handle,pos,anchor,width,sampling,rng,min_confidence,adaptive=nil,all_ids: false)
++      raw = handle.lattice(pos,anchor,all_ids: all_ids)
+       predecessor = 0
+       proposals = []
+       window = adaptive if adaptive.is_a?(SampledWindow)
+diff --git a/lib/citri/engine/qwen4/rx7900xtx/draft_graph.rb b/lib/citri/engine/qwen4/rx7900xtx/draft_graph.rb
+index b38489b..8e26507 100644
+--- a/lib/citri/engine/qwen4/rx7900xtx/draft_graph.rb
++++ b/lib/citri/engine/qwen4/rx7900xtx/draft_graph.rb
+@@ -10,6 +10,11 @@ class Citri::Engine::Qwen4::RX7900XTX
+     MATRIX_FORMAT = {'BF16'=>16, 'Q8_0'=>40, 'Q6_K'=>46}.freeze
+     # Rows of the feature injection schedules.
+     INJECTIONS = [8,32].freeze
++    # Token IDs follow the order of the BPE merges, so the frequent ones come
++    # first: 99.9% of code and English is below this one. A forecast usually
++    # scores only these rows of the output matrix, a quarter of its time.
++    COMMON_IDS = 98_304
++    ALL_IDS = Compute::Mode.verify(8) # the schedule that scores the whole vocabulary
+     attr_reader :taps
+ 
+     def initialize(path,width,target:nil)
+@@ -70,7 +75,7 @@ class Citri::Engine::Qwen4::RX7900XTX
+       @hidden,@norm,@convolved,@proj = Array.new(4) { reserve(32*2048) }
+       @dynamic = reserve(width*512)
+       @q = reserve(width*2048)
+-      @k,@v = Array.new(2) { reserve(32*256) }
++      @k,@v = Array.new(2) { reserve(5*32*256) }
+       @tiles = reserve(width*16*64*130)
+       @ff = reserve(width*6144)
+       @qx = reserve(32*10240/32*10)
+@@ -122,13 +127,16 @@ class Citri::Engine::Qwen4::RX7900XTX
+           end
+         end
+         @chain = [ctx]
+-        record_forecast
++        record_forecast([COMMON_IDS,@vocab].min)
+         if profile
+           @forecast_labels = @profile_labels
+           @profile_labels = nil
+           @gpu_times = "\0" * (@forecast_labels.size*8)
+         end
+         Compute.check(Compute.finish(ctx))
++        Compute.check(Compute.begin_extra(ctx,ALL_IDS))
++        record_forecast(@vocab)
++        Compute.check(Compute.finish(ctx))
+         INJECTIONS.each do |batch|
+           Compute.check(Compute.begin_extra(ctx,Compute::Mode.inject(batch)))
+           record_injection(batch)
+@@ -184,11 +192,14 @@ class Citri::Engine::Qwen4::RX7900XTX
+       Compute.check(Compute.run_chain(@chain,1,Compute::Mode::STATE_IN))
+     end
+ 
+-    def lattice(pos,anchor)
++    def lattice(pos,anchor,all_ids:false)
+       raise 'missing committed features' unless pos==@next_pos
+       @host[@params*4,16] = [pos,@width,@first,anchor].pack('L4')
+       @embedding.gather([anchor]) { |bytes| @host.pointer(@input*4,bytes) }
+-      if @pending_injection
++      if all_ids
++        flush_injection
++        Compute.check(Compute.run_chain(@chain,1,ALL_IDS))
++      elsif @pending_injection
+         Compute.check(Compute.run_draft(@ctx,@pending_injection))
+         @pending_injection = nil
+       else
+@@ -274,16 +285,29 @@ class Citri::Engine::Qwen4::RX7900XTX
+       end
+     end
+ 
+-    def dispatch(pipe,grid,*args)
++    # The ops of dflash2.comp, each in a pipeline of its own.
++    def op(number,grid,*args,joined:true)
++      pipe=@kernels[number] ||= begin
++        code=File.binread(File.join(ROOT,'build/dflash2.spv'))
++        Compute.check(Compute.add_variant(@ctx,code,code.bytesize,2,[number,0].pack('L2')))
++        @kernels.size+1
++      end
++      dispatch(pipe,grid,number,*args,joined:joined)
++    end
++
++    # Not joined: the next dispatch does not depend on this one, and its
++    # barrier covers both.
++    def dispatch(pipe,grid,*args,joined:true)
+       @profile_labels << @stage if @profile_labels
+       x,y,z=grid
+-      Compute.record_grid(@ctx,pipe,args.pack('L*').ljust(64,"\0"),x,y||1,z||1)
++      Compute.public_send(joined ? :record_grid : :record_grid_unjoined,@ctx,pipe,args.pack('L*').ljust(64,"\0"),x,y||1,z||1)
+     end
+ 
+-    def matrix(name,input,out,batch,gate:nil,prepared:false)
++    def matrix(name,input,out,batch,gate:nil,prepared:false,rows:nil,joined:true)
+       head = name=='output.weight'
+       t=head ? @head : @model.tensors.fetch(name)
+-      cols,rows=t.dims
++      cols=t.dims[0]
++      rows||=t.dims[1]
+       format=MATRIX_FORMAT.fetch(t.type)
+       second_format = gate ? MATRIX_FORMAT.fetch(@model.tensors.fetch(gate).type) : 0
+       if !prepared && (format>=32 || second_format>=32)
+@@ -294,19 +318,22 @@ class Citri::Engine::Qwen4::RX7900XTX
+       shader="dflash2_head#{tile}" if head && @shared_head
+       weights = head && @shared_head ? @buffers.last.last : @weights.fetch(name)
+       pipe=kernel(shader,[format,second_format])
+-      dispatch(pipe,[rows/4,batch/tile],input,@qx,out,cols,weights,gate ? @weights.fetch(gate) : 0,0,0,0,rows)
++      dispatch(pipe,[rows/4,batch/tile],input,@qx,out,cols,weights,gate ? @weights.fetch(gate) : 0,0,0,0,rows,joined:joined)
+     end
+ 
+     def norm(x,out,weight,batch)
+-      dispatch(0,[1,batch],0,x,out,2048,@weights.fetch(weight),1)
++      op(0,[1,batch],x,out,2048,@weights.fetch(weight),1)
+     end
+ 
+-    def kv(layer,batch,input,mode)
++    def kv_projections(layer,batch,input,joined:false)
+       block="blk.#{layer}."
+-      matrix(block+'attn_k.weight',input,@k,batch,prepared:true)
+-      matrix(block+'attn_v.weight',input,@v,batch,prepared:true)
++      matrix(block+'attn_k.weight',input,@k+layer*32*256,batch,prepared:true,joined:false)
++      matrix(block+'attn_v.weight',input,@v+layer*32*256,batch,prepared:true,joined:joined)
++    end
++
++    def kv(layer,batch,mode,joined:true)
+       keys,values=@kv[layer]
+-      dispatch(0,[2,batch],0,@k,keys,128,@weights.fetch(block+'attn_k_norm.weight'),2,mode==1 ? @inject_params : @params,mode,values,@v)
++      op(0,[2,batch],@k+layer*32*256,keys,128,@weights.fetch("blk.#{layer}.attn_k_norm.weight"),2,mode==1 ? @inject_params : @params,mode,values,@v+layer*32*256,joined:joined)
+     end
+ 
+     def record_injection(n)
+@@ -319,14 +346,15 @@ class Citri::Engine::Qwen4::RX7900XTX
+       matrix('fc.weight',@features,@hidden,n)
+       norm(@hidden,@norm,'enc.output_norm.weight',n)
+       dispatch(kernel('prepare'),[2048*n/32],@norm,0,0,0,0,@qx,0,0,0)
+-      5.times { |i| kv(i,n,@norm,1) }
++      5.times { |i| kv_projections(i,n,@norm,joined:i==4) }
++      5.times { |i| kv(i,n,1,joined:i==4) }
+     end
+ 
+     def convolution(prefix,x,out,side,residual=0)
+-      dispatch(0,[16,@width],1,x,out,@dynamic,@weights.fetch(prefix+'_conv_base'),side,residual)
++      op(1,[16,@width],x,out,@dynamic,@weights.fetch(prefix+'_conv_base'),side,residual)
+     end
+ 
+-    def record_forecast
++    def record_forecast(ids)
+       n=@width
+       Compute.input(@ctx,@params*4,16)
+       Compute.input(@ctx,@input*4,8192)
+@@ -338,11 +366,12 @@ class Citri::Engine::Qwen4::RX7900XTX
+         matrix(b+'attn_conv_proj.weight',@norm,@dynamic,n)
+         convolution(b+'attn',@norm,@convolved,0)
+         dispatch(kernel('prepare'),[2048*n/32],@convolved,0,0,0,0,@qx,0,0,0)
+-        kv(i,n,@convolved,2)
++        kv_projections(i,n,@convolved)
+         matrix(b+'attn_q.weight',@convolved,@proj,n,prepared:true)
+-        dispatch(0,[16,n],0,@proj,@q,128,@weights.fetch(b+'attn_q_norm.weight'),16,@params,0)
+-        dispatch(0,[64,n,16],2,@q,@tiles,*@kv[i],@params)
+-        dispatch(0,[16,n],3,@tiles,@convolved)
++        kv(i,n,2,joined:false)
++        op(0,[16,n],@proj,@q,128,@weights.fetch(b+'attn_q_norm.weight'),16,@params,0)
++        op(2,[64,n,16],@q,@tiles,*@kv[i],@params)
++        op(3,[16,n],@tiles,@convolved)
+         matrix(b+'attn_output.weight',@convolved,@proj,n)
+         convolution(b+'attn',@proj,@hidden,1,residual)
+         norm(@hidden,@norm,b+'ffn_norm.weight',n)
+@@ -357,10 +386,10 @@ class Citri::Engine::Qwen4::RX7900XTX
+       norm(residual,@norm,'output_norm.weight',n)
+       matrix('selector_hidden.weight',@norm,@gate,n)
+       @stage='vocabulary projection'
+-      matrix('output.weight',@norm,@logits,n)
++      matrix('output.weight',@norm,@logits,n,rows:ids)
+       @stage='candidate selection'
+-      input=@logits+@vocab # The anchor has no proposal distribution.
+-      count=@vocab
++      input=@logits+ids # The anchor has no proposal distribution.
++      count=ids
+       i=0
+       loop do
+         groups=(count+255)/256
+@@ -371,7 +400,7 @@ class Citri::Engine::Qwen4::RX7900XTX
+         count=groups*16
+         i+=1
+       end
+-      dispatch(0,[256,n-1],4,input,@result,@table_word,@table_word+@vocab*128,@gate,@params)
++      op(4,[256,n-1],input,@result,@table_word,@table_word+@vocab*128,@gate,@params)
+       Compute.output(@ctx,@result*4,(n-1)*1088)
+     end
+   end
+diff --git a/lib/citri/engine/qwen4/rx7900xtx/graph_prefill.rb b/lib/citri/engine/qwen4/rx7900xtx/graph_prefill.rb
+index c3803ef..482e119 100644
+--- a/lib/citri/engine/qwen4/rx7900xtx/graph_prefill.rb
++++ b/lib/citri/engine/qwen4/rx7900xtx/graph_prefill.rb
+@@ -21,7 +21,7 @@ class Citri::Engine::Qwen4::RX7900XTX
+                 else
+                   shader || 'projection'
+                 end
+-        if ENV['CITRI_PROFILE_WEIGHTS']=='1' && %w[tile_prompt qwen4_verify2 qwen4_verify4 qwen4_verify_partial projection].include?(label)
++        if ENV['CITRI_PROFILE_WEIGHTS']=='1' && label.match?(/\A(tile_prompt|qwen4_(split\d_)?verify\d|projection)\z/)
+           @weight_labels ||= @weights.values.to_h { |offset,t,_| [offset,"#{t.name.sub(/\Ablk\.\d+\./,'').delete_suffix('.weight')} #{t.type} #{t.dims.first(2).join('x')}"] }
+           names = params.unpack('L16')[4,2].reject(&:zero?).map { |offset| @weight_labels.fetch(offset,'?') }
+           label = "#{label} #{names.join('+')}"
+@@ -64,8 +64,10 @@ class Citri::Engine::Qwen4::RX7900XTX
+ 
+     def schedule_operations(sequence)
+       ops = sequence.each
++      joined = []
+       loop do
+-        kernel, groups, args = ops.next
++        kernel, groups, args, group = ops.next
++        joined << [@prompt_dispatches.size,group] if group
+         if kernel == :direct
+           # A row unit's dispatch for verification rows.
+           @prompt_dispatches << args
+@@ -89,6 +91,12 @@ class Citri::Engine::Qwen4::RX7900XTX
+           prompt_op(kernel, groups, args, 0, @batch)
+         end
+       end
++      # Ops of one group run without barriers between them.
++      joined.each_cons(2) do |(i,a),(j,b)|
++        next unless a == b
++        raise 'grouped ops must be one dispatch each' unless j == i+1
++        @prompt_dispatches[i][4] = :independent
++      end
+     end
+ 
+     def schedule_convolution(groups, args) = prompt_op(0, groups, args, 0, @batch)
+@@ -186,7 +194,9 @@ class Citri::Engine::Qwen4::RX7900XTX
+       end
+       serial = kernel.zero? && serial_op?(args.first)
+       schedule = [start, serial ? count : 0].pack('L2').ljust(64, "\0")
+-      @prompt_dispatches << [prompt_kernel(prompt_shader(kernel)), schedule, groups, serial ? 1 : count]
++      # Verification rows run each op in a pipeline of its own.
++      formats = [args.first,0] if kernel.zero? && @saving_prefix
++      @prompt_dispatches << [prompt_kernel(prompt_shader(kernel),formats), schedule, groups, serial ? 1 : count]
+       return if reused
+       (first...first+count).each do |token|
+         params = args.dup
+@@ -218,11 +228,16 @@ class Citri::Engine::Qwen4::RX7900XTX
+     # (generic or fused; :direct entries carry packed verification rows).
+     def lifetimes(ops, owner)
+       spans = {}
+-      ops.each_with_index do |(kernel, _, args), index|
++      # The ops of a group run together, so all their operands live as long.
++      groups = {}
++      ops.each_with_index { |(_,_,_,group),i| (groups[group] ||= [i,i])[1] = i if group }
++      ops.each_with_index do |(kernel, _, args, group), index|
++        from, to = groups.fetch(group,[index,index])
+         words = kernel == :direct ? args[1].unpack('L*') : temporary_operands(kernel,args)
+         words.each do |word|
+           if (base_addr = owner.call(word))
+-            (spans[base_addr] ||= [index,index])[1] = index
++            span = spans[base_addr] ||= [from,to]
++            span[0], span[1] = [span[0],from].min, [span[1],to].max
+           end
+         end
+         next if kernel == :direct
+diff --git a/lib/citri/engine/qwen4/rx7900xtx/qwen4.rb b/lib/citri/engine/qwen4/rx7900xtx/qwen4.rb
+index f615509..b4140da 100644
+--- a/lib/citri/engine/qwen4/rx7900xtx/qwen4.rb
++++ b/lib/citri/engine/qwen4/rx7900xtx/qwen4.rb
+@@ -524,6 +524,14 @@ class Citri::Engine::Qwen4::RX7900XTX
+     def attention(x)
+       start = @dispatches.size
+       output = super
++      # Projections of x, then what reads only them, then the K write with
++      # the first pool scores.
++      run = @dispatches[start..].drop_while { |op| op[0] == 2 }.first(12)
++      kinds = run.map { |kernel,_,args| kernel >= KERNELS.size ? :projection : args.first }
++      if @sparse && kinds.values_at(0,1,2,7,8).uniq == [:projection] && kinds.values_at(3,4,9) == [5,5,5] &&
++         kinds[5] == kinds[6] && kinds.values_at(10,11) == [29,30]
++        reorder(run,[[0,1,2,7,8],[3,4,6,9,10],[5,11]])
++      end
+       i = @dispatches.index.with_index { |op,k| k >= start && op[0] == 1 }
+       tile_op, merge_op = @dispatches[i,2] if i
+       if tile_op && sparse_tiles?(tile_op[2])
+@@ -543,10 +551,9 @@ class Citri::Engine::Qwen4::RX7900XTX
+     # the last run without a barrier. The block yields [kernel, words].
+     def mark_independent_projections(ops)
+       return if ENV['CITRI_JOIN_ALL'] == '1'
+-      shaders = %w[tile_prompt qwen4_verify2 qwen4_verify4 qwen4_verify_partial]
+       projection = lambda do |kernel|
+         name = @prompt_kernels.key(kernel)&.first
+-        name ? shaders.include?(name) : @variants.key(kernel) && @variants.key(kernel).first & 256 == 0
++        name ? name.match?(/\A(tile_prompt|qwen4_(split\d_)?verify\d)\z/) : @variants.key(kernel) && @variants.key(kernel).first & 256 == 0
+       end
+       ops.each_cons(2) do |a,b|
+         ka,wa = yield(a)
+@@ -590,8 +597,9 @@ class Citri::Engine::Qwen4::RX7900XTX
+       i = 0
+       while i < ops.size
+         unit = starts[ops[i].object_id]
++        group = @op_groups&.[](ops[i]) if rows > 1 && @saving_prefix
+         unless unit
+-          result << ops[i]
++          result << (group ? [*ops[i].first(3),group] : ops[i])
+           i += 1
+           next
+         end
+@@ -606,6 +614,7 @@ class Citri::Engine::Qwen4::RX7900XTX
+           else
+             result << [kernel,groups,params]
+           end
++          result.last[3], group = group, nil if group # a unit joins with its first dispatch
+         end
+         i = j+1
+       end
+@@ -725,6 +734,13 @@ class Citri::Engine::Qwen4::RX7900XTX
+     # down projection is split by stream.
+     def split_mixer(down) = @windowed ? @mixer_products[down] : nil
+ 
++    # Waves per weight row for verification projections with few output rows.
++    def projection_split(first, second, args)
++      _, _, _, cols, _, _, residual, inverse, _, rows = args
++      return unless rows <= 260 && second.zero? && first < 256 && residual.zero? && inverse.zero?
++      {2048=>2, 8192=>4}[cols]
++    end
++
+     def schedule_projection(kernel, groups, args)
+       if @short_kernels.key?(kernel)
+         grid = groups.is_a?(Array) ? groups : [groups,@batch]
+@@ -734,14 +750,11 @@ class Citri::Engine::Qwen4::RX7900XTX
+       unless groups.is_a?(Array)
+         return if (@batch%128).zero? && @prefill_mix.key?(args[2])
+         first, second = @variants.key(kernel)
+-        if @saving_prefix && [3,5,6,7].include?(@batch)
+-          tile = prompt_kernel('qwen4_verify_partial',[first,second])
+-          params = args.dup
+-          params[14] = @batch
+-          @prompt_dispatches << [tile,params.pack('L16'),groups,1]
++        if @saving_prefix && @batch.between?(2,8) && (split = projection_split(first,second,args))
++          @prompt_dispatches << [prompt_kernel("qwen4_split#{split}_verify#{@batch}",[first,second]),args.pack('L16'),groups,1]
+           return
+         end
+-        if [2,4].include?(@batch)
++        if @batch.between?(2,7)
+           tile = prompt_kernel("qwen4_verify#{@batch}",[first,second])
+           @prompt_dispatches << [tile,args.pack('L16'),groups,1]
+           return
+@@ -1057,9 +1070,31 @@ class Citri::Engine::Qwen4::RX7900XTX
+     # Target verification widths reuse the fused decode kernels row by row.
+     def verify_rows? = @saving_prefix && @batch.between?(2,8)
+ 
++    # Runs of recorded ops that verification rows run in another order, some
++    # of them together: each entry of `order` is an index into the run or a
++    # list of indices without dependencies between them.
++    def reorder(run, order)
++      raise 'a run must keep all its ops' unless order.flatten.sort == (0...run.size).to_a
++      @reordered ||= {}.compare_by_identity
++      @op_groups ||= {}.compare_by_identity
++      order.each { |entry| entry.each { |i| @op_groups[run[i]] = run[entry.first].object_id } if entry.is_a?(Array) }
++      @reordered[run.first] = order.flatten.map { |i| run[i] }
++    end
++
++    def verification_order
++      result = []
++      i = 0
++      while i < @dispatches.size
++        run = @reordered&.[](@dispatches[i]) || [@dispatches[i]]
++        result.concat(run)
++        i += run.size
++      end
++      result
++    end
++
+     def short_operations(scalar: false)
+       return apply_row_units(@dispatches, 1) if scalar
+-      return apply_row_units(@dispatches, @batch) if verify_rows?
++      return apply_row_units(verification_order, @batch) if verify_rows?
+       # Short prefill tails: FFN units, and the stream normalization with
+       # sixteen tiles per stream.
+       apply_row_units(@dispatches, @batch, tails: true).each_with_object([]) do |op,result|
+@@ -1174,6 +1209,7 @@ class Citri::Engine::Qwen4::RX7900XTX
+ 
+     def ple(x)
+       raise 'unsupported PLE convolution geometry' unless meta('ple.conv_kernel') == 4 && meta('ple.ngram_size') == 3
++      start = @dispatches.size
+       @ple_input = alloc(@emb)
+       key = grouped_norm(matrix('ple_key', @ple_input), 'ple_norm_key')
+       query = grouped_norm(x, 'ple_norm_query')
+@@ -1185,6 +1221,9 @@ class Citri::Engine::Qwen4::RX7900XTX
+       y = alloc(input_width)
+       record(0, (input_width+63)/64, 28, x, gated, normalized, weight('ple_conv1d.weight').first,
+              state(input_width*9), y, input_width)
++      run = @dispatches[start..]
++      kinds = run.map { |kernel,_,args| kernel >= KERNELS.size ? :projection : kernel == 2 ? :pack : args.first }
++      reorder(run,[[0,3],[1,4],2,5,6,7]) if kinds == [:pack,:projection,0,0,:projection,27,0,28]
+       y
+     end
+ 
+diff --git a/shaders/decode.comp b/shaders/decode.comp
+index b5d7e4d..9f5be42 100644
+--- a/shaders/decode.comp
++++ b/shaders/decode.comp
+@@ -1,4 +1,5 @@
+ #version 450
++#extension GL_EXT_control_flow_attributes : require
+ #ifdef QWEN4
+ #extension GL_KHR_shader_subgroup_arithmetic : require
+ #extension GL_KHR_shader_subgroup_shuffle_relative : require
+@@ -39,6 +40,10 @@ void select_token() {
+ #else
+ layout(push_constant) uniform Params { uint op, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o; } p;
+ #endif
++// One op per pipeline keeps its code small: a pipeline of all the ops spends
++// more time fetching instructions than a short dispatch takes to run.
++layout(constant_id=0) const uint fixed_op=0xffffffffu;
++#define OP (fixed_op!=0xffffffffu ? fixed_op : p.op)
+ shared float scratch[64];
+ uint lane = gl_LocalInvocationID.x;
+ uint row = gl_WorkGroupID.x;
+@@ -48,12 +53,26 @@ void put(uint at, float x) { w[at] = floatBitsToUint(x); }
+ float sigmoid(float x) { return 1.0 / (1.0 + exp(-x)); }
+ float silu(float x) { return x * sigmoid(x); }
+ #include "wave_sum64.glsl"
++// A row's sum of squares. Eight reads are in flight at a time: one after the
++// other, a row takes as long as its chain of memory accesses.
++float row_squares(uint base,uint n) {
++    float ss=0;
++    for(uint t=lane;t<n;t+=512) {
++        float x[8];
++        [[unroll]] for(uint i=0;i<8;i++) x[i]=t+64*i<n ? readf(base+t+64*i) : 0;
++        [[unroll]] for(uint i=0;i<8;i++) ss+=x[i]*x[i];
++    }
++    return ss;
++}
+ void norm() {
+     uint base = p.a + row*p.d;
+-    float ss = 0;
+-    for (uint t=lane; t<p.d; t+=64) { float x=readf(base+t); ss += x*x; }
++    float ss = row_squares(base,p.d);
+     float inv = inversesqrt(sum64(ss) / float(p.d) + uintBitsToFloat(p.e));
+-    for (uint t=lane; t<p.d; t+=64) put(p.c+row*p.d+t, readf(base+t)*inv*readf(p.b+row*p.f+t));
++    for(uint t=lane;t<p.d;t+=512) {
++        vec2 x[8];
++        [[unroll]] for(uint i=0;i<8;i++) x[i]=t+64*i<p.d ? vec2(readf(base+t+64*i),readf(p.b+row*p.f+t+64*i)) : vec2(0);
++        [[unroll]] for(uint i=0;i<8;i++) if(t+64*i<p.d) put(p.c+row*p.d+t+64*i, x[i].x*inv*x[i].y);
++    }
+ }
+ void convolution() {
+     if (idx >= p.e) return;
+@@ -96,7 +115,7 @@ void delta() {
+     uint q=p.a+(head%kh)*width, key=q+kh*width;
+     float qscale,kscale,decay,beta;
+ #ifdef QWEN4
+-    if(p.op==34) {
++    if(OP==34) {
+         qscale=readf(p.h+4*head);
+         kscale=readf(p.h+4*head+1);
+         decay=readf(p.h+4*head+2);
+@@ -150,8 +169,7 @@ void rope_norm() {
+     uvec3 rp=uvec3(w[p.g],w[p.g+1],w[p.g+2]);
+ #endif
+     uint dim=p.e, base=p.a+row*p.d, rot=p.f;
+-    float ss=0;
+-    for(uint t=lane;t<dim;t+=64) { float x=readf(base+t); ss+=x*x; }
++    float ss=row_squares(base,dim);
+     float inv=inversesqrt(sum64(ss)/float(dim)+uintBitsToFloat(p.h));
+     for(uint t=lane;t<dim;t+=64) {
+         float x=readf(base+t)*readf(p.b+t)*inv;
+@@ -282,7 +300,7 @@ void attention_long() {
+     if(lane<16) {
+         acc=scratch[lane]+scratch[16+lane]+scratch[32+lane]+scratch[48+lane];
+         denom=denominators[0]+denominators[1]+denominators[2]+denominators[3];
+-        if(p.op==15) {
++        if(OP==15) {
+             uint dst=p.c+(head*p.i+p.j)*stride;
+             put(dst+channel,acc);
+             if(channel==0) { put(dst+dim,mx); put(dst+dim+1,denom); }
+@@ -349,10 +367,10 @@ void argmax() {
+ #endif
+ void execute_token() {
+ #ifdef QWEN4
+-    if(p.op==8 && p.d==256 && p.e==8 && gl_SubgroupSize>=32) { route_qwen4(); return; }
+-    if(p.op>=21) { qwen4_op(); return; }
++    if(OP==8 && p.d==256 && p.e==8 && gl_SubgroupSize>=32) { route_qwen4(); return; }
++    if(OP>=21) { qwen4_op(); return; }
+ #endif
+-    switch(p.op) {
++    switch(OP) {
+     case 0: norm(); break;
+     case 1: convolution(); break;
+     case 2: delta(); break;
+diff --git a/shaders/dflash2.comp b/shaders/dflash2.comp
+index 1d4f8ef..c1f4a8d 100644
+--- a/shaders/dflash2.comp
++++ b/shaders/dflash2.comp
+@@ -1,12 +1,16 @@
+ #version 460
+ #extension GL_KHR_shader_subgroup_arithmetic : require
++#extension GL_EXT_control_flow_attributes : require
+ layout(local_size_x=128) in;
+ layout(binding=0,std430) buffer Arena { uint w[]; };
+ layout(binding=1,std430) readonly buffer SelectorTables { uint table[]; };
+ layout(push_constant) uniform Params {
+-    uint op,x,outv,a,b,c,d,e,f,g,h;
++    uint unused,x,outv,a,b,c,d,e,f,g,h;
+ } p;
+ 
++// One op per pipeline keeps its code small.
++layout(constant_id=0) const uint op=0;
++
+ float readf(uint i) { return uintBitsToFloat(w[i]); }
+ void put(uint i,float v) { w[i]=floatBitsToUint(v); }
+ uint lane=gl_LocalInvocationIndex, group=gl_WorkGroupID.x, row=gl_WorkGroupID.y;
+@@ -24,7 +28,11 @@ void norm() {
+     // e = write rotated keys to a ring (1) or temporary rows (2).
+     uint n=p.a, start=(row*p.c+group)*n;
+     float ss=0;
+-    for(uint i=lane;i<n;i+=128) {float x=readf(p.x+start+i); ss+=x*x;}
++    for(uint i=lane;i<n;i+=1024) {
++        float x[8];
++        [[unroll]] for(uint k=0;k<8;k++) x[k]=i+128*k<n ? readf(p.x+start+i+128*k) : 0;
++        [[unroll]] for(uint k=0;k<8;k++) ss+=x[k]*x[k];
++    }
+     float inv=inversesqrt(reduce_sum(ss)/float(n)+1e-6);
+     if(n==128u && p.d!=0u) {
+         if(lane>=64) return;
+@@ -113,9 +121,9 @@ void selector() {
+     }
+ }
+ void main() {
+-    if(p.op==0) norm();
+-    else if(p.op==1) conv();
+-    else if(p.op==2) attention();
+-    else if(p.op==3) merge_attention();
+-    else if(p.op==4) selector();
++    if(op==0) norm();
++    else if(op==1) conv();
++    else if(op==2) attention();
++    else if(op==3) merge_attention();
++    else if(op==4) selector();
+ }
+diff --git a/shaders/qwen4_ops.glsl b/shaders/qwen4_ops.glsl
+index 3ed46b0..d6496d8 100644
+--- a/shaders/qwen4_ops.glsl
++++ b/shaders/qwen4_ops.glsl
+@@ -189,7 +189,7 @@ void scatter_pools() {
+         uint s=w[p.a+i];
+         larger+=uint(s>cutoff); ties+=uint(s==cutoff);
+     }
+-    if(p.op==39) {
++    if(OP==39) {
+         float g=sum64(float(larger)), e=sum64(float(ties));
+         if(lane==0) { w[p.c+1+2*row]=uint(g); w[p.c+2+2*row]=uint(e); }
+         return;
+@@ -347,7 +347,7 @@ void cache_write_pair() {
+     }
+ }
+ void qwen4_op() {
+-    if(p.op==43) {
++    if(OP==43) {
+         if(w[p.d]!=0) return;
+         // One workgroup per language projects the float input to the LM head.
+         float dot_product=0.0;
+@@ -357,7 +357,7 @@ void qwen4_op() {
+         if(lane==0) put(p.c+row,score+readf(p.b+30*2048+row));
+         return;
+     }
+-    if(p.op==44) {
++    if(OP==44) {
+         if(w[p.d]!=0) {
+             // This row may still hold an answer bias from the previous block.
+             if(lane<18) put(p.c+lane,0.0);
+@@ -391,7 +391,7 @@ void qwen4_op() {
+         }
+         return;
+     }
+-    if(p.op==42) {
++    if(OP==42) {
+         // Each recent token occurs in exactly one lane. Apply penalties before
+         // the full-vocabulary argmax or top-k reduction.
+         uint id=w[p.b+lane];
+@@ -401,13 +401,13 @@ void qwen4_op() {
+         }
+         return;
+     }
+-    if(p.op==41) { cache_write_pair(); return; }
+-    if(p.op==38) { segment_experts(); return; }
++    if(OP==41) { cache_write_pair(); return; }
++    if(OP==38) { segment_experts(); return; }
+ #ifndef PROMPT
+-    if(p.op==39 || p.op==40) { scatter_pools(); return; }
++    if(OP==39 || OP==40) { scatter_pools(); return; }
+ #endif
+-    if(p.op==37) { order_experts(); return; }
+-    if(p.op==36) {
++    if(OP==37) { order_experts(); return; }
++    if(OP==36) {
+         float ss=0;
+         for(uint i=lane;i<p.c;i+=64) {
+             float x=readf(p.a+row*p.c+i);
+@@ -418,10 +418,10 @@ void qwen4_op() {
+         return;
+     }
+ #ifndef PROMPT
+-    if(p.op==35) { count_pool_bins(); return; }
++    if(OP==35) { count_pool_bins(); return; }
+ #endif
+-    if(p.op==34) { delta(); return; }
+-    if(p.op==33) {
++    if(OP==34) { delta(); return; }
++    if(OP==33) {
+         uint q=p.a+(row%p.k)*128, k=q+p.k*128;
+         float qs=0, ks=0;
+         for(uint t=lane;t<128;t+=64) {
+@@ -439,41 +439,49 @@ void qwen4_op() {
+         }
+         return;
+     }
+-    if(p.op==32) { top_candidates(); return; }
+-    if(p.op==29) { pool_index_key(); return; }
++    if(OP==32) { top_candidates(); return; }
++    if(OP==29) { pool_index_key(); return; }
+ #ifdef PROMPT
+-    if(p.op==45) { pool_index_key_rows(); return; }
++    if(OP==45) { pool_index_key_rows(); return; }
+ #endif
+-    if(p.op==30) { score_pools(); return; }
+-    if(p.op==31) { select_pools(); return; }
+-    if(p.op==21 && idx<p.d) {
++    if(OP==30) { score_pools(); return; }
++    if(OP==31) { select_pools(); return; }
++    if(OP==21 && idx<p.d) {
+         put(p.c+idx,silu(readf(p.a+idx)/float(p.e)));
+-    } else if(p.op==22 && idx<p.d) {
++    } else if(OP==22 && idx<p.d) {
+         float v=0;
+         for(uint h=0;h<p.e;h++)
+             v+=readf(p.a+h*p.d+idx)*sigmoid(readf(p.b+h*p.d+idx));
+         put(p.c+idx,v/float(p.e));
+-    } else if(p.op==23 && idx<p.e*p.f) {
++    } else if(OP==23 && idx<p.e*p.f) {
+         float gate=2*sigmoid(readf(p.c+idx/p.e)/float(p.f));
+         put(p.d+idx,readf(p.a+idx)+gate*readf(p.b+idx%p.e));
+-    } else if(p.op==24 && idx<p.d) {
++    } else if(OP==24 && idx<p.d) {
+         put(p.c+idx,sigmoid(readf(p.a+idx))*readf(p.b+idx));
+-    } else if(p.op==25) {
++    } else if(OP==25) {
+         float s=0;
+         for(uint c=lane;c<p.d;c+=64) s+=readf(p.a+row*p.d+c)*readf(p.b+c);
+         s=sum64(s);
+         if(lane==0) put(p.c+row,s);
+-    } else if(p.op==26 && idx<p.e) {
++    } else if(OP==26 && idx<p.e) {
+         float v=0;
+         for(uint i=0;i<p.f;i++) v+=readf(p.a+i*p.e+idx)*readf(p.b+i);
+         put(p.d+idx,v+sigmoid(readf(p.g))*readf(p.c+idx));
+-    } else if(p.op==27) {
++    } else if(OP==27) {
+         float s=0;
+-        for(uint c=lane;c<p.e;c+=64) s+=readf(p.a+row*p.e+c)*readf(p.b+row*p.e+c);
++        for(uint c=lane;c<p.e;c+=512) {
++            vec2 v[8];
++            [[unroll]] for(uint i=0;i<8;i++) v[i]=c+64*i<p.e ? vec2(readf(p.a+row*p.e+c+64*i),readf(p.b+row*p.e+c+64*i)) : vec2(0);
++            [[unroll]] for(uint i=0;i<8;i++) s+=v[i].x*v[i].y;
++        }
+         s=sum64(s)*inversesqrt(float(p.e));
+         float gate=sigmoid(sign(s)*sqrt(max(abs(s),1e-6)));
+-        for(uint c=lane;c<p.e;c+=64) put(p.d+row*p.e+c,gate*readf(p.c+c));
+-    } else if(p.op==28 && idx<p.g) {
++        for(uint c=lane;c<p.e;c+=512) {
++            float v[8];
++            [[unroll]] for(uint i=0;i<8;i++) v[i]=c+64*i<p.e ? readf(p.c+c+64*i) : 0;
++            [[unroll]] for(uint i=0;i<8;i++) if(c+64*i<p.e) put(p.d+row*p.e+c+64*i,gate*v[i]);
++        }
++    } else if(OP==28 && idx<p.g) {
+         uint hist=p.e+idx*9;
+         vec2 w0=unpackHalf2x16(w[p.d+2*idx]), w1=unpackHalf2x16(w[p.d+2*idx+1]);
+         float cur=readf(p.c+idx);
+diff --git a/shaders/qwen4_verify_split.comp b/shaders/qwen4_verify_split.comp
+new file mode 100644
+index 0000000..229f07c
+--- /dev/null
++++ b/shaders/qwen4_verify_split.comp
+@@ -0,0 +1,41 @@
++#version 460
++#extension GL_EXT_control_flow_attributes : require
++#extension GL_EXT_integer_dot_product : require
++#extension GL_KHR_shader_subgroup_clustered : require
++layout(local_size_x=128*SPLIT) in;
++layout(binding=0,std430) buffer Arena { uint w[]; };
++layout(constant_id=0) const uint first_format=1;
++layout(constant_id=1) const uint second_format=0;
++layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,tables,rows; } p;
++#include "tile_dot.glsl"
++// A projection to a few hundred rows, for TOKEN_TILE verification rows. One
++// wave per weight row would leave most of the GPU idle, waiting for a chain
++// of reads, so SPLIT waves share each row.
++shared float parts[4*SPLIT*TOKEN_TILE];
++void main() {
++    uint wave=gl_LocalInvocationIndex/32, lane=gl_LocalInvocationIndex%32;
++    uint part=wave%SPLIT, row=4*gl_WorkGroupID.x+wave/SPLIT, blocks=p.cols/32;
++    float sum[TOKEN_TILE];
++    [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) sum[t]=0;
++    for(uint i=32*part+lane;i<blocks;i+=32*SPLIT) {
++        uint index=row*blocks+i;
++        QuantBlock a;
++        if(first_format>=32) load_quant_block(p.a,first_format-32,index,a);
++        [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) {
++            xbase=p.x+t*p.cols;
++            uint q=p.qx+(t*blocks+i)*10;
++            if(first_format>=32) sum[t]+=quant_dot(a,first_format-32,q,uintBitsToFloat(w[q]));
++            else sum[t]+=block_dot(p.a,first_format,row,32*i,index%32,index/32,q,0);
++        }
++    }
++    [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) {
++        float v=subgroupClusteredAdd(sum[t],32);
++        if(lane==0) parts[TOKEN_TILE*wave+t]=v;
++    }
++    barrier();
++    if(part==0 && lane<TOKEN_TILE) {
++        float v=0;
++        [[unroll]] for(uint k=0;k<SPLIT;k++) v+=parts[TOKEN_TILE*(wave+k)+lane];
++        w[p.outvec+lane*p.rows+row]=floatBitsToUint(v);
++    }
++}
+diff --git a/shaders/tile_matvec.comp b/shaders/tile_matvec.comp
+index f794b1a..1be8004 100644
+--- a/shaders/tile_matvec.comp
++++ b/shaders/tile_matvec.comp
+@@ -65,9 +65,6 @@ void main() {
+         if(second_format>=32) load_quant_block(second,second_format-32,index,b);
+ #endif
+         [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) {
+-#ifdef PARTIAL_WINDOW
+-            if(t>=p.used) break;
+-#endif
+ #ifdef EXPERT_TILE
+             if(jobs[t]==0xffffffffu) continue;
+             uint input_row=p.slot_input!=0 ? jobs[t] : jobs[t]/p.used;
+@@ -94,9 +91,6 @@ void main() {
+         }
+     }
+     [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) {
+-#ifdef PARTIAL_WINDOW
+-        if(t>=p.used) break;
+-#endif
+ #ifdef EXPERT_TILE
+         if(jobs[t]==0xffffffffu) continue;
+         uint output_row=jobs[t];
+diff --git a/test/phase_sampling_test.rb b/test/phase_sampling_test.rb
+index a68158f..9d95100 100644
+--- a/test/phase_sampling_test.rb
++++ b/test/phase_sampling_test.rb
+@@ -42,7 +42,7 @@ class PhaseSamplingTest < Minitest::Test
+     first = (ids + logits * 16).pack('e*')
+     second = ((1..16).to_a + [0.0] * 256).pack('e*')
+     handle = Object.new
+-    handle.define_singleton_method(:lattice) { |_, _| first + second }
++    handle.define_singleton_method(:lattice) { |_, _, **| first + second }
+     proposals = Citri::Engine::Qwen4::RX7900XTX::DFlash2.propose(handle, 0, 3, 3, @thinking, Random.new(1), 0)
+     assert_equal CLOSE, proposals[0][0]
+     assert_equal 16, proposals[0][1].size

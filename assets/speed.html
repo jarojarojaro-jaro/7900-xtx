@@ -31,9 +31,9 @@ footer{display:flex;justify-content:space-between;font-size:18px;color:#8e8a83;m
 // Rows of [label, unit, [note, before, now] per model]. For seconds, less is better. Conditions and raw files: README
 const MODELS=[['Qwen4 35B','450K window'],['Muse Glimmer 1.5 30B','500K window']];
 const ROWS=[
- ['Decode','tok/s',['code',299.9,409.0],['code',114.2,287.3]],
+ ['Decode','tok/s',['code',299.9,465.3],['code',114.2,287.3]],
  ['Decode, long','tok/s',['at 440K',227.1,254.6],['at 119K',60.7,94.4]],
- ['Prefill','tok/s',['32K prompt',4215,4904],['30K prompt',758.2,1226]],
+ ['Prefill','tok/s',['32K prompt',4215,4900],['30K prompt',758.2,1226]],
  ['Prefill, long','tok/s',['440K prompt',3934,4885],['119K prompt',630.5,1029.1]],
  ['TTFT','s',['next question at 440K',1.37,.55],['new 30K prompt',40.0,25.9]]];
 const f=(n,u)=>u==='s'?n.toFixed(n<10?2:1):Math.round(n).toLocaleString('en-US');

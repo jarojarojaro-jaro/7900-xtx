@@ -1,15 +1,43 @@
-SHORT T=0.0 code: 327.0 t/s (tok=300, chunks=300, ttft=7048ms, srv 326.9 t/s, pwr=184W) md5=bccb35ca039122e32027ab7f8eeb80ce
-SHORT T=0.0 tech: 295.5 t/s (tok=300, chunks=291, ttft=198ms, srv 295.4 t/s, pwr=188W) md5=76ea8ee4da16209997207598ccba53fe
-SHORT T=0.0 pl: 137.6 t/s (tok=300, chunks=300, ttft=235ms, srv 137.6 t/s, pwr=191W) md5=7d59c2d9b0136704db29b78eddf0fee6
-SHORT T=0.0 json: 472.2 t/s (tok=300, chunks=300, ttft=216ms, srv 472.1 t/s, pwr=184W) md5=5e43355cad7b25d2ad4c89910e1a85ab
-SHORT T=0.0 median: 311.2 (srv 311.2) t/s, ttft=225ms, pwr=188W (0.60J/t, 1.65t/s/W)
-SHORT T=0.7 code: 327.1 t/s (tok=300, chunks=300, ttft=7160ms, srv 327.1 t/s, pwr=190W) md5=5b89fa95f803bcf1080e6fea09495074
-SHORT T=0.7 tech: 279.1 t/s (tok=300, chunks=295, ttft=117ms, srv 279.1 t/s, pwr=188W) md5=0b9cab4d4185b2d5f9287c62cc4ba2ab
-SHORT T=0.7 pl: 152.5 t/s (tok=300, chunks=300, ttft=180ms, srv 152.5 t/s, pwr=186W) md5=d7aa29d1433179bd5bd7dc79e5f2d9d1
-SHORT T=0.7 json: 483.1 t/s (tok=300, chunks=300, ttft=137ms, srv 483.1 t/s, pwr=195W) md5=6325830e0cf497509f1674f70c9bf621
-SHORT T=0.7 median: 303.1 (srv 303.1) t/s, ttft=158ms, pwr=188W (0.62J/t, 1.61t/s/W)
-MID8K: prompt_tok=8195 comp_tok=16 wall=8.60s ttft=8505ms prefill=963.5 (srv 5073.0) t/s decode=163.7 (srv 158.4) t/s pwr=168W (1.03J/t, 0.97t/s/W) md5=66adcc706b4bfdda0d6733fbdc2d022a
-MID32K: prompt_tok=32774 comp_tok=16 wall=6.46s ttft=6388ms prefill=5130.4 (srv 5169.4) t/s decode=201.7 (srv 192.3) t/s pwr=95W (0.47J/t, 2.12t/s/W) md5=446fe0f6523ce80e5b60f69459bec714
-LONG128K: prompt_tok=127999 comp_tok=128 wall=26.02s ttft=25448ms prefill=5029.9 (srv 5052.3) t/s decode=221.9 (srv 219.2) t/s pwr=181W (0.82J/t, 1.23t/s/W) md5=006818b086d3794efa3769cdcc147309
-EDIT: prompt_tok=1420 comp_tok=512 wall=1.31s ttft=498ms prefill=2854.0 (srv 3050.2) t/s decode=627.8 (srv 627.6) t/s pwr=193W (0.31J/t, 3.25t/s/W) md5=f6a821cb8b4295df59e4a13cc61fcc8a
-FILL: prompt_tok=440000 comp_tok=128 wall=99.41s ttft=98710ms prefill=4457.5 (srv 4805.5) t/s decode=180.5 (srv 176.2) t/s pwr=180W (1.00J/t, 1.00t/s/W) md5=1a73c57aa0b32febdba557f32a466e9f
+SHORT T=0.0 code: 409.5 t/s (tok=300, chunks=300, ttft=7169ms, srv 409.4 t/s, pwr=183W) md5=d1519ddeb10e9867bfa7336ad64b1bb1
+SHORT T=0.0 tech: 358.4 t/s (tok=300, chunks=290, ttft=186ms, srv 358.4 t/s, pwr=184W) md5=dd6ac5defae38003a4e24d811d5cf638
+SHORT T=0.0 pl: 165.6 t/s (tok=300, chunks=300, ttft=234ms, srv 165.6 t/s, pwr=200W) md5=ef99470678a50204d7c963bb65245581
+SHORT T=0.0 json: 485.9 t/s (tok=300, chunks=300, ttft=214ms, srv 485.9 t/s, pwr=192W) md5=5e43355cad7b25d2ad4c89910e1a85ab
+SHORT T=0.0 median: 383.9 (srv 383.9) t/s, ttft=224ms, pwr=193W (0.50J/t, 1.99t/s/W)
+SHORT T=0.7 code: 390.4 t/s (tok=300, chunks=300, ttft=7215ms, srv 390.4 t/s, pwr=187W) md5=d6fe9c51ebb863e63fafb8ce565a782e
+SHORT T=0.7 tech: 359.5 t/s (tok=300, chunks=289, ttft=187ms, srv 359.5 t/s, pwr=202W) md5=695f5d446a7e2b1207544192b53592ea
+SHORT T=0.7 pl: 174.5 t/s (tok=300, chunks=300, ttft=157ms, srv 174.5 t/s, pwr=198W) md5=f648ae2841d1cd1b22e398c34fea6dc8
+SHORT T=0.7 json: 555.3 t/s (tok=300, chunks=300, ttft=136ms, srv 555.2 t/s, pwr=200W) md5=7abaeb5a1fec3e9d7fb1a36bf0d3fad1
+SHORT T=0.7 median: 374.9 (srv 374.9) t/s, ttft=172ms, pwr=197W (0.53J/t, 1.90t/s/W)
+MID8K: prompt_tok=8195 comp_tok=16 wall=8.71s ttft=8622ms prefill=950.4 (srv 4992.0) t/s decode=168.6 (srv 167.3) t/s pwr=196W (1.16J/t, 0.86t/s/W) md5=446fe0f6523ce80e5b60f69459bec714
+MID32K: prompt_tok=32774 comp_tok=16 wall=6.56s ttft=6493ms prefill=5047.9 (srv 5086.8) t/s decode=221.1 (srv 213.4) t/s pwr=190W (0.86J/t, 1.16t/s/W) md5=27803cb6455c6065051422e8564d5a89
+LONG128K: prompt_tok=127999 comp_tok=128 wall=25.87s ttft=25373ms prefill=5044.8 (srv 5062.6) t/s decode=253.5 (srv 251.1) t/s pwr=186W (0.73J/t, 1.36t/s/W) md5=8de2322e51fe5db1d547c8b4083bd1ae
+EDIT: prompt_tok=1420 comp_tok=512 wall=1.24s ttft=499ms prefill=2843.9 (srv 3092.6) t/s decode=692.5 (srv 690.8) t/s pwr=207W (0.30J/t, 3.34t/s/W) md5=f6a821cb8b4295df59e4a13cc61fcc8a
+SHORT T=0.0 code: 411.5 t/s (tok=300, chunks=300, ttft=7184ms, srv 411.5 t/s, pwr=180W) md5=d1519ddeb10e9867bfa7336ad64b1bb1
+SHORT T=0.0 tech: 358.6 t/s (tok=300, chunks=290, ttft=181ms, srv 358.6 t/s, pwr=185W) md5=dd6ac5defae38003a4e24d811d5cf638
+SHORT T=0.0 pl: 166.4 t/s (tok=300, chunks=300, ttft=233ms, srv 166.4 t/s, pwr=200W) md5=ef99470678a50204d7c963bb65245581
+SHORT T=0.0 json: 490.1 t/s (tok=300, chunks=300, ttft=211ms, srv 490.1 t/s, pwr=188W) md5=5e43355cad7b25d2ad4c89910e1a85ab
+SHORT T=0.0 median: 385.0 (srv 385.0) t/s, ttft=222ms, pwr=191W (0.50J/t, 2.01t/s/W)
+SHORT T=0.7 code: 399.2 t/s (tok=300, chunks=300, ttft=7352ms, srv 399.1 t/s, pwr=163W) md5=2c266c96635a632eede878500b256c19
+SHORT T=0.7 tech: 358.7 t/s (tok=300, chunks=293, ttft=187ms, srv 358.7 t/s, pwr=190W) md5=b1d7e11a683856b9ed8e389bf61b7b8c
+SHORT T=0.7 pl: 175.2 t/s (tok=300, chunks=300, ttft=152ms, srv 175.2 t/s, pwr=203W) md5=69bca20c0cdc5acc8e8a629679dbcf1a
+SHORT T=0.7 json: 554.7 t/s (tok=300, chunks=300, ttft=138ms, srv 554.6 t/s, pwr=188W) md5=7abaeb5a1fec3e9d7fb1a36bf0d3fad1
+SHORT T=0.7 median: 378.9 (srv 378.9) t/s, ttft=170ms, pwr=190W (0.50J/t, 2.00t/s/W)
+MID8K: prompt_tok=8195 comp_tok=16 wall=8.73s ttft=8633ms prefill=949.3 (srv 4953.3) t/s decode=157.2 (srv 156.0) t/s pwr=223W (1.42J/t, 0.70t/s/W) md5=446fe0f6523ce80e5b60f69459bec714
+MID32K: prompt_tok=32774 comp_tok=16 wall=6.55s ttft=6486ms prefill=5052.9 (srv 5076.1) t/s decode=221.3 (srv 213.7) t/s pwr=227W (1.03J/t, 0.97t/s/W) md5=27803cb6455c6065051422e8564d5a89
+LONG128K: prompt_tok=127999 comp_tok=128 wall=25.97s ttft=25474ms prefill=5024.7 (srv 5044.0) t/s decode=254.8 (srv 252.4) t/s pwr=189W (0.74J/t, 1.35t/s/W) md5=8de2322e51fe5db1d547c8b4083bd1ae
+EDIT: prompt_tok=1420 comp_tok=512 wall=1.21s ttft=475ms prefill=2989.3 (srv 3146.0) t/s decode=694.5 (srv 694.1) t/s pwr=207W (0.30J/t, 3.36t/s/W) md5=f6a821cb8b4295df59e4a13cc61fcc8a
+SHORT T=0.0 code: 409.0 t/s (tok=300, chunks=300, ttft=7202ms, srv 409.0 t/s, pwr=185W) md5=d1519ddeb10e9867bfa7336ad64b1bb1
+SHORT T=0.0 tech: 361.7 t/s (tok=300, chunks=290, ttft=186ms, srv 361.6 t/s, pwr=200W) md5=dd6ac5defae38003a4e24d811d5cf638
+SHORT T=0.0 pl: 166.6 t/s (tok=300, chunks=300, ttft=232ms, srv 166.6 t/s, pwr=199W) md5=ef99470678a50204d7c963bb65245581
+SHORT T=0.0 json: 487.9 t/s (tok=300, chunks=300, ttft=218ms, srv 487.9 t/s, pwr=187W) md5=5e43355cad7b25d2ad4c89910e1a85ab
+SHORT T=0.0 median: 385.4 (srv 385.3) t/s, ttft=225ms, pwr=195W (0.51J/t, 1.98t/s/W)
+SHORT T=0.7 code: 406.1 t/s (tok=300, chunks=300, ttft=7153ms, srv 406.1 t/s, pwr=194W) md5=2c266c96635a632eede878500b256c19
+SHORT T=0.7 tech: 350.5 t/s (tok=300, chunks=291, ttft=185ms, srv 350.4 t/s, pwr=188W) md5=063ba36c11c58f16d69aa9e7ca3b2859
+SHORT T=0.7 pl: 170.1 t/s (tok=300, chunks=300, ttft=160ms, srv 170.1 t/s, pwr=198W) md5=259af04b529ab2d7116cd3537598aaf6
+SHORT T=0.7 json: 584.2 t/s (tok=300, chunks=300, ttft=146ms, srv 584.1 t/s, pwr=205W) md5=79f8997ae5b3cd02092ef46fc8d4d341
+SHORT T=0.7 median: 378.3 (srv 378.2) t/s, ttft=173ms, pwr=196W (0.52J/t, 1.93t/s/W)
+MID8K: prompt_tok=8195 comp_tok=16 wall=8.71s ttft=8616ms prefill=951.2 (srv 4996.4) t/s decode=167.8 (srv 166.4) t/s pwr=193W (1.15J/t, 0.87t/s/W) md5=446fe0f6523ce80e5b60f69459bec714
+MID32K: prompt_tok=32774 comp_tok=16 wall=6.52s ttft=6455ms prefill=5077.3 (srv 5111.8) t/s decode=218.5 (srv 211.3) t/s pwr=232W (1.06J/t, 0.94t/s/W) md5=27803cb6455c6065051422e8564d5a89
+LONG128K: prompt_tok=127999 comp_tok=128 wall=26.00s ttft=25496ms prefill=5020.4 (srv 5039.6) t/s decode=253.3 (srv 251.0) t/s pwr=187W (0.74J/t, 1.35t/s/W) md5=8de2322e51fe5db1d547c8b4083bd1ae
+EDIT: prompt_tok=1420 comp_tok=512 wall=1.21s ttft=477ms prefill=2977.2 (srv 3139.9) t/s decode=694.6 (srv 694.2) t/s pwr=199W (0.29J/t, 3.49t/s/W) md5=f6a821cb8b4295df59e4a13cc61fcc8a
+FILL: prompt_tok=440000 comp_tok=128 wall=99.51s ttft=98945ms prefill=4446.9 (srv 4798.0) t/s decode=223.8 (srv 221.9) t/s pwr=172W (0.77J/t, 1.30t/s/W) md5=b1d5a6f203b99c6855ce49732cd887fb

@@ -15,6 +15,7 @@ Each row was measured on its own, before and after that one change. The rows do 
 | Prompt kernels rebuilt | The recurrence runs in blocks of 16 tokens on the matrix units, the stream mixer works in cache-sized windows, convolutions, packing and small matrices run in tiles | **+18.5%** | reading 128K tokens, 4,342 → 5,145 tok/s; +17.5% at 32K, +18% at 440K; loss on real text within noise | [prompt-kernels.patch](qwen4-35b-a3b-sc117/citri/prompt-kernels.patch) |
 | Copying from the chat | When the answer repeats earlier text, the next tokens come from there and the drafter rests | **+13%** | editing a file, T=0, 571 → 646 tok/s; other tasks unchanged | [context-copy.patch](qwen4-35b-a3b-sc117/citri/context-copy.patch) |
 | Drafting only what pays off | When sampling, one more draft token only if it is worth its time | **+12%** | decode, T=0.7, 279 → 313 | [sampled-window.patch](qwen4-35b-a3b-sc117/citri/sampled-window.patch) |
+| Cheaper rounds | A shader for each check width, more waves for small matrices, independent steps together, a pipeline per small step, and a drafter that scores the frequent 40% of the vocabulary | **+14%** | code, T=0, 408 → 465 tok/s; prose +16%, 245 → 283; same loss on real text | [cheaper-rounds.patch](qwen4-35b-a3b-sc117/citri/cheaper-rounds.patch) |
 | Kernels reshaped for this model | Workgroup shapes for 4 columns, shared weight reads, wider mixer groups, mapped n-gram table | **+7%** | decode, T=0, 243.2 → 259.2 | [0016](qwen4-35b-a3b-sc117/patches/0016-Populate-n-gram-table-and-profile-4-columns.patch), [0019](qwen4-35b-a3b-sc117/patches/0019-S6-share-adjacent-IQ3_S-expert-reads-and-mix-8-posit.patch) |
 | The CPU stays awake | Short GPU runs are polled instead of waited for: a sleeping core woke up 0.3 to 0.4 ms late, every round. One core is busy while the model writes | **+3%** | code, T=0, 395 → 407 tok/s; prose +2%, reading +2% | [poll-short-runs.patch](qwen4-35b-a3b-sc117/citri/poll-short-runs.patch) |
 | New chats go on from the system message | A saved state right after it, whatever its length | **1.38 → 0.09 s** | first token of a new chat behind a 5,800-token system message | [system-checkpoint.patch](qwen4-35b-a3b-sc117/citri/system-checkpoint.patch) |
@@ -45,14 +46,14 @@ The engines are not written from scratch: each folder names the project it build
 
 ## Against the previous setups
 
-![Decode on code against our previous setups: Qwen4 35B +36%, Muse Glimmer 1.5 30B +152%](assets/speed.png)
+![Decode on code against our previous setups: Qwen4 35B +55%, Muse Glimmer 1.5 30B +152%](assets/speed.png)
 
 | Average tok/s, before → now | Code | English prose | Reading a 30K prompt | Window |
 |---|---:|---:|---:|---:|
-| [Qwen4 35B](qwen4-35b-a3b-sc117/citri/) | 300 → **409** (+36%) | 215 → **249** (+16%) | 4,215 → **4,904** (+16%) | 450K |
+| [Qwen4 35B](qwen4-35b-a3b-sc117/citri/) | 300 → **465** (+55%) | 215 → **283** (+32%) | 4,215 → **4,900** (+16%) | 450K |
 | [Muse Glimmer 1.5 30B](muse-glimmer-1.5-30b/) | 114 → **287** (+152%) | 63 → **140** (+122%) | 758 → **1,226** (+62%) | 500K |
 
-26 December 2026 for the current setups (two runs each), stock card, one user, T=0. **Before** is what we showed last for each model: the [Vulkan + MTP setup](qwen4-35b-a3b-sc117/README.md) for Qwen4, first posted on 12 December, and our [HIP setup](muse-glimmer-1.5-30b/README.md#hip-with-q8_0-kv) for Glimmer from 19 and 20 December. Both were measured again on 22 December on the same tasks as the new setups, so these averages differ from the headline numbers we posted back then (254 tok/s for Qwen4, 135 on Python for Glimmer).
+26 December 2026 for the current setups (three runs for Qwen4, two for Glimmer), stock card, one user, T=0. **Before** is what we showed last for each model: the [Vulkan + MTP setup](qwen4-35b-a3b-sc117/README.md) for Qwen4, first posted on 12 December, and our [HIP setup](muse-glimmer-1.5-30b/README.md#hip-with-q8_0-kv) for Glimmer from 19 and 20 December. Both were measured again on 22 December on the same tasks as the new setups, so these averages differ from the headline numbers we posted back then (254 tok/s for Qwen4, 135 on Python for Glimmer).
 
 Code is seven tasks (Python, Rust, Java, JSON and a file edit), prose is three. Qwen4 answers without thinking, up to 400 tokens; Glimmer with low reasoning, up to 800, reasoning included. Answers differ between setups. Raw results: [Qwen4](qwen4-35b-a3b-sc117/citri/results/), [Glimmer](muse-glimmer-1.5-30b/citri/common-test.jsonl).
 
