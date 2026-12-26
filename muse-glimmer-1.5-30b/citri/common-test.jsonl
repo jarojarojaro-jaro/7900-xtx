@@ -1,15 +1,30 @@
-{"kind": "warm", "task": "warm", "prompt": 158, "cached": 0, "out": 22, "decode": 218.0, "ttft": 0.396}
-{"kind": "warm", "task": "warm", "prompt": 158, "cached": 157, "out": 22, "decode": 225.1, "ttft": 0.079}
-{"kind": "code", "task": "python", "prompt": 174, "cached": 0, "out": 800, "decode": 175.8, "ttft": 0.481}
-{"kind": "code", "task": "python", "prompt": 178, "cached": 0, "out": 800, "decode": 224.9, "ttft": 0.357}
-{"kind": "code", "task": "rust", "prompt": 174, "cached": 0, "out": 800, "decode": 163.0, "ttft": 0.351}
-{"kind": "code", "task": "java", "prompt": 174, "cached": 0, "out": 800, "decode": 161.2, "ttft": 0.353}
-{"kind": "code", "task": "json", "prompt": 176, "cached": 0, "out": 799, "decode": 305.4, "ttft": 0.359}
-{"kind": "code", "task": "json", "prompt": 178, "cached": 0, "out": 609, "decode": 351.5, "ttft": 0.358}
-{"kind": "code", "task": "edit", "prompt": 694, "cached": 0, "out": 666, "decode": 331.4, "ttft": 0.748}
-{"kind": "prose", "task": "en", "prompt": 175, "cached": 0, "out": 730, "decode": 89.9, "ttft": 0.332}
-{"kind": "prose", "task": "en", "prompt": 175, "cached": 0, "out": 800, "decode": 133.0, "ttft": 0.332}
-{"kind": "prose", "task": "en", "prompt": 170, "cached": 0, "out": 626, "decode": 133.1, "ttft": 0.35}
-{"kind": "prefill", "task": "cold", "prompt": 30476, "cached": 0, "out": 56, "decode": 157.3, "ttft": 25.914, "ok": true}
-{"kind": "next", "task": "warm", "prompt": 30460, "cached": 30208, "out": 800, "decode": 143.9, "ttft": 0.489}
-{"vram_mib": 23808}
+{"kind": "warm", "task": "warm", "prompt": 158, "cached": 0, "out": 23, "decode": 128.6, "ttft": 0.411}
+{"kind": "warm", "task": "warm", "prompt": 158, "cached": 157, "out": 23, "decode": 188.2, "ttft": 0.077}
+{"kind": "code", "task": "python", "prompt": 174, "cached": 0, "out": 800, "decode": 221.7, "ttft": 0.449}
+{"kind": "code", "task": "python", "prompt": 178, "cached": 0, "out": 739, "decode": 264.8, "ttft": 0.321}
+{"kind": "code", "task": "rust", "prompt": 174, "cached": 0, "out": 800, "decode": 257.8, "ttft": 0.318}
+{"kind": "code", "task": "java", "prompt": 174, "cached": 0, "out": 800, "decode": 227.2, "ttft": 0.317}
+{"kind": "code", "task": "json", "prompt": 176, "cached": 0, "out": 796, "decode": 391.8, "ttft": 0.317}
+{"kind": "code", "task": "json", "prompt": 178, "cached": 0, "out": 800, "decode": 379.5, "ttft": 0.314}
+{"kind": "code", "task": "edit", "prompt": 694, "cached": 0, "out": 666, "decode": 407.3, "ttft": 0.698}
+{"kind": "prose", "task": "en", "prompt": 175, "cached": 0, "out": 691, "decode": 115.8, "ttft": 0.316}
+{"kind": "prose", "task": "en", "prompt": 175, "cached": 0, "out": 800, "decode": 161.4, "ttft": 0.318}
+{"kind": "prose", "task": "en", "prompt": 170, "cached": 0, "out": 646, "decode": 150.5, "ttft": 0.317}
+{"kind": "prefill", "task": "cold", "prompt": 30476, "cached": 0, "out": 56, "decode": 173.8, "ttft": 24.892, "ok": true}
+{"kind": "next", "task": "warm", "prompt": 30460, "cached": 30208, "out": 800, "decode": 159.3, "ttft": 0.509}
+{"vram_mib": 20361}
+{"kind": "warm", "task": "warm", "prompt": 158, "cached": 0, "out": 23, "decode": 161.7, "ttft": 0.393}
+{"kind": "warm", "task": "warm", "prompt": 158, "cached": 157, "out": 23, "decode": 204.6, "ttft": 0.071}
+{"kind": "code", "task": "python", "prompt": 174, "cached": 0, "out": 800, "decode": 222.3, "ttft": 0.448}
+{"kind": "code", "task": "python", "prompt": 178, "cached": 0, "out": 739, "decode": 264.7, "ttft": 0.319}
+{"kind": "code", "task": "rust", "prompt": 174, "cached": 0, "out": 800, "decode": 257.5, "ttft": 0.319}
+{"kind": "code", "task": "java", "prompt": 174, "cached": 0, "out": 800, "decode": 227.0, "ttft": 0.316}
+{"kind": "code", "task": "json", "prompt": 176, "cached": 0, "out": 796, "decode": 391.3, "ttft": 0.317}
+{"kind": "code", "task": "json", "prompt": 178, "cached": 0, "out": 800, "decode": 379.1, "ttft": 0.314}
+{"kind": "code", "task": "edit", "prompt": 694, "cached": 0, "out": 666, "decode": 407.1, "ttft": 0.695}
+{"kind": "prose", "task": "en", "prompt": 175, "cached": 0, "out": 691, "decode": 115.7, "ttft": 0.315}
+{"kind": "prose", "task": "en", "prompt": 175, "cached": 0, "out": 800, "decode": 161.2, "ttft": 0.318}
+{"kind": "prose", "task": "en", "prompt": 170, "cached": 0, "out": 646, "decode": 150.3, "ttft": 0.315}
+{"kind": "prefill", "task": "cold", "prompt": 30476, "cached": 0, "out": 56, "decode": 174.1, "ttft": 24.826, "ok": true}
+{"kind": "next", "task": "warm", "prompt": 30460, "cached": 30208, "out": 800, "decode": 159.5, "ttft": 0.509}
+{"vram_mib": 20361}

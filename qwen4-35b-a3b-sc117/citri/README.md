@@ -2,11 +2,11 @@
 
 | Average tok/s | HIP, 11 Dec | [MTP](../README.md) | This setup |
 |---|---:|---:|---:|
-| **Code** | 155 | 300 | **399** |
-| **English prose** | 114 | 215 | **239** |
-| **Reading a 32.8K-token prompt** | 1,911 | 4,215 | **4,963** |
+| **Code** | 155 | 300 | **409** |
+| **English prose** | 114 | 215 | **249** |
+| **Reading a 32.8K-token prompt** | 1,911 | 4,215 | **4,904** |
 
-24 December 2026 for this setup, the others 22 December. T=0, one user. Code is seven tasks (Python, Rust, Java, JSON and a file edit), prose is three, up to 400 tokens each, server-side rates weighted by tokens. The HIP column is our tuned llama.cpp build with MTP drafts and Q4_0 KV, one run. All three use the same SC117 model file and a 450,560-token window. The MTP prefill run had 2K of the 32.8K tokens cached.
+26 December 2026 for this setup (two runs), the others 22 December. T=0, one user. Code is seven tasks (Python, Rust, Java, JSON and a file edit), prose is three, up to 400 tokens each, server-side rates weighted by tokens. The HIP column is our tuned llama.cpp build with MTP drafts and Q4_0 KV, one run. All three use the same SC117 model file and a 450,560-token window. The MTP prefill run had 2K of the 32.8K tokens cached.
 
 **The fast lane for code.** Same weights, same 450,560-token window and same Q8_0 KV cache as our [MTP setup](../README.md), but with the DFlash2 drafter and our sampling patch: **+20 to 23%** overall and **+29 to 35%** on code, JSON and edits.
 
@@ -24,7 +24,7 @@
 | All of the above | 265 → **318** | 260 → **320** | 255 → **311** |
 | Polish prose | **198** → 157 | **198** → 159 | **194** → 173 |
 
-22 December 2026, stock card, one user. Two runs per engine in alternating order, up to 400 tokens per answer, server-side rates weighted by tokens. [Raw results](results/). The averages above are from 24 December ([raw](results/common-test-24-dec.jsonl)).
+22 December 2026, stock card, one user. Two runs per engine in alternating order, up to 400 tokens per answer, server-side rates weighted by tokens. [Raw results](results/). The averages above are from 26 December ([raw](results/common-test-26-dec.jsonl), [the build of 24 December on the same day](results/common-test-24-dec-build.jsonl)).
 
 | Long chats, T=0, code and English | 8K | 32K | 128K | 440K |
 |---|---:|---:|---:|---:|
@@ -44,7 +44,7 @@ One run per length, before [`block-cutoff.patch`](block-cutoff.patch) and everyt
 | Reading 128K / 440K tokens, tok/s | 4,233 / 3,941 | **5,052 / 4,806** |
 | Polish / 128 tokens after 440K, tok/s | **172 / 231.7** | 137.6 / 176.2 |
 
-Same script and prompts, 24 December, [raw lines](results/12-dec-test-now.txt).
+Same script and prompts, 24 December, [raw lines](results/12-dec-test-now.txt). One run of the 26 December build gave the same within a few percent: 305.6 median, 629.0 file edit, 5,043 and 4,791 reading.
 
 ## What we changed
 
@@ -53,6 +53,8 @@ Same script and prompts, 24 December, [raw lines](results/12-dec-test-now.txt).
 * **Reading prompts of any length, +5%.** The five matrix shaders used to wait for weights between two barriers. [`load-ahead.patch`](load-ahead.patch) requests the next weights and inputs before multiplying the current ones, and spaces the rows in shared memory 34 words apart instead of 36. 32K: 4,050 → 4,246 tok/s, 128K: 4,111 → 4,314, 440K: 3,941 → 4,127 ([log](results/load-ahead.txt)). The model state after 128K tokens has the same checksums.
 * **Reading prompts, another +18%.** [`prompt-kernels.patch`](prompt-kernels.patch) rebuilds most of what is not a big matrix. The recurrent layers used to go token by token. Sixteen tokens now form one small triangular system, and its products run on the matrix units: 19.6 → 6.9 µs per token. The four-stream mixer runs in windows of 1,024 tokens that fit the card's 96 MB cache: 13.6 → 8.2 µs. Causal convolutions, the small BF16 matrices and the shared expert run in tiles, expert outputs travel in FP16, and small steps no longer start a workgroup for every 32 values. The 440K prompt went from 111 to 90 s. Cold prompts: 32K 4,279 → 5,029 tok/s, 128K 4,342 → 5,145, 440K 4,127 → 4,885 ([log](results/prompt-kernels.txt)). The last bits change, so we compared the loss on 3,840 tokens of real text after long prompts: −0.0008 ± 0.0012, no larger than changing the batch size (+0.0008 ± 0.0012).
 * **Rewriting a file, +13%.** When the answer repeats at least 16 tokens from the chat, [`context-copy.patch`](context-copy.patch) takes the next ones from there and skips the drafter. The model still checks every token. Three alternating pairs at T=0: file edit 571 → 646 tok/s, everything else within ±1.1%. [Test](context_copy_test.rb). `CITRI_CONTEXT_COPY=0` turns it off.
+* **No naps between rounds, +3% on code.** After every round the CPU core that waits for the card fell asleep and woke up 0.3 to 0.4 ms late. [`poll-short-runs.patch`](poll-short-runs.patch) keeps asking for up to 30 ms instead. Same day, alternating runs at T=0: code 395 → 407 tok/s, prose 243 → 248, reading 4,815 → 4,910. The price is one busy core while the model writes (6% before), and none when idle.
+* **New chats behind the same system message start at once.** The engine could only go back to multiples of 8,192 tokens, so agents paid for their system message in every new chat. [`system-checkpoint.patch`](system-checkpoint.patch) saves the state right after it, from 1,024 tokens up. Behind 5,800 tokens the first token of a new chat came after **0.09 s instead of 1.38 s**, with no change in speed elsewhere. The idea is from Citri Muse 0.4.1. [Test](system_checkpoint_test.rb).
 * **Going back to a long chat.** [`live-fork.patch`](live-fork.patch) keeps the original conversation in system RAM when you edit a message or ask a side question. Returning to a 121K-token chat took 0.8 s, against 30 s for reading it again.
 * **Our weights.** Two small patches let the engine use Unsloth's n-gram table from the main setup, so you download it once.
 * **Serving.** [`server.rb`](server.rb) adds forced and named tool calls.

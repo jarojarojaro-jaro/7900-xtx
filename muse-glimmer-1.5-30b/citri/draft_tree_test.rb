@@ -44,12 +44,24 @@ class DraftTreeTest < Minitest::Test
 
   # A noisy copy of the target's own scores along the lattice's transitions: depth i knows the anchor and one predecessor.
   class Drafter
-    def initialize(target, noise) = (@target, @noise, @random = target, noise, Random.new(3))
+    def initialize(target, noise, sharp = 1) = (@target, @noise, @sharp, @random = target, noise, sharp, Random.new(3))
     def inject_path(position, path)
       raise 'features of the wrong rows' unless position+path.size == @target.position
     end
 
-    def lattice(_pos, anchor, size)
+    # As the engine: seven depths, and the other eight when asked for.
+    attr_reader :rests
+    def lattice(_pos, anchor)
+      @whole = scores(anchor, 15)
+      @whole.byteslice(0, 7*1088)
+    end
+
+    def rest_lattice
+      @rests = @rests.to_i+1
+      @whole.byteslice(7*1088, 8*1088)
+    end
+
+    def scores(anchor, size)
       history = @target.tokens.last(2) + [anchor]
       previous = [history]
       size.times.map do
@@ -58,7 +70,7 @@ class DraftTreeTest < Minitest::Test
         ids = best.each_index.sort_by { |i| -best[i] - @noise*@random.rand }.first(16)
         rows = Array.new(16) do |k|
           values = DraftTreeTest.logits(previous[k] || previous.first)
-          ids.map { |id| values[id] + @noise*(@random.rand-0.5) }
+          ids.map { |id| @sharp*(values[id] + @noise*(@random.rand-0.5)) }
         end
         previous = ids.map { |id| previous.first.last(2) + [id] }
         ids.map(&:to_f).pack('e*') + rows.map { |r| r.pack('e*') }.join
@@ -68,13 +80,14 @@ class DraftTreeTest < Minitest::Test
 
   def sampling(temperature) = Q::Sampling.new(temperature: temperature, top_p: 0.95, top_k: 20)
 
-  def decode(temperature, count, seed: 1, noise: 1.5)
+  def decode(temperature, count, seed: 1, noise: 1.5, sharp: 1)
     prompt = [3, 5, 8]
     target = Target.new(prompt)
     out = []
     s, rng = sampling(temperature), Random.new(seed)
     anchor = s.sample(DraftTreeTest.row(prompt), rng)
-    Q::MuseDFlash.decode(target, Drafter.new(target, noise), nil, anchor, count, 10_000, 16, s, rng, Random.new(9), 0.35) { |id| out << id }
+    @drafter = Drafter.new(target, noise, sharp)
+    Q::MuseDFlash.decode(target, @drafter, nil, anchor, count, 10_000, 16, s, rng, Random.new(9), 0.35) { |id| out << id }
     [out, target]
   end
 
@@ -90,6 +103,14 @@ class DraftTreeTest < Minitest::Test
     puts "T=0: #{(600.0/target.rounds).round(2)} tokens per round, #{target.branched} of #{target.rounds} rounds left the first path"
     assert_operator target.rounds, :<, 300
     assert_operator target.branched, :>, 20
+  end
+
+  # Where the drafter is sure, a round goes past the seven depths scored first.
+  def test_a_sure_draft_takes_the_other_depths
+    out, target = decode(0.0, 600, noise: 0.05, sharp: 20)
+    assert_equal greedy(600), out
+    puts "sure draft: #{(600.0/target.rounds).round(2)} tokens per round, #{@drafter.rests} of #{target.rounds} rounds took the other depths"
+    assert_operator @drafter.rests.to_i, :>, 5
   end
 
   # The check itself: a token found in any row, not in a child, must show.
@@ -128,9 +149,10 @@ class DraftTreeTest < Minitest::Test
   def test_the_tree_holds_the_likeliest_nodes
     random = Random.new(5)
     50.times do |k|
-      depth = k.even? ? 7 : 15
+      # Seven depths, all fifteen at once, and the others on demand.
+      depth = k%3 == 0 ? 7 : 15
       raw = depth.times.map { |d| (0...16).map { |i| (d*100+i).to_f }.pack('e*') + Array.new(256) { random.rand*8 }.pack('e*') }.join
-      tree = D::Tree.new(7, raw, depth, 16)
+      tree = k%3 == 2 ? D::Tree.new(7, raw.byteslice(0, 7*1088), 16) { raw.byteslice(7*1088..) } : D::Tree.new(7, raw, 16)
       p = lambda do |level, column|
         scores = raw.byteslice(level*1088+64*(1+column), 64).unpack('e*')
         weights = scores.map { |v| Math.exp(v/D::Tree::TEMPERATURE) }
@@ -202,7 +224,7 @@ class DraftTreeTest < Minitest::Test
       tokens << s.sample(cached_row(prompt), rng)
       while tokens.size < 7
         raw = drafts[tokens.last(3)][k%3]
-        tree = D::Tree.new(tokens.last, raw, 7, 16)
+        tree = D::Tree.new(tokens.last, raw, 16)
         paths = []
         tree.ids.each_with_index { |id, i| paths << (i.zero? ? tokens : paths[tree.parents[i]] + [id]) }
         path, id, = tree.follow(Lazy.new(paths, method(:cached_row)), s, rng)
@@ -225,5 +247,5 @@ class DraftTreeTest < Minitest::Test
 
   Lazy = Struct.new(:paths, :make) { def [](i) = make.call(paths[i]) }
   def cached_row(history) = (@rows ||= {})[history.last(3)] ||= DraftTreeTest.row(history)
-  def new_lattice(last) = Drafter.new(Struct.new(:tokens).new(last.first(2)), 1.5).lattice(0, last.last, 7)
+  def new_lattice(last) = Drafter.new(Struct.new(:tokens).new(last.first(2)), 1.5).scores(last.last, 7)
 end

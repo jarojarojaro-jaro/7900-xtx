@@ -2,39 +2,40 @@
 
 | Average tok/s | Our HIP setup | Now |
 |---|---:|---:|
-| **Code** | 114 | **217** |
-| **English prose** | 63 | **114** |
-| **Reading a 30K-token prompt** | 758 | **1,176** |
-| Reading a 119K-token prompt | 631 | **1,003** |
+| **Code** | 114 | **287** |
+| **English prose** | 63 | **140** |
+| **Reading a 30K-token prompt** | 758 | **1,226** |
+| Reading a 119K-token prompt | 631 | **1,029** |
 
-500,000-token window, one stock 24 GB card, DFlash2 drafting. 24 December 2026, T=0, low reasoning, one user. Code is seven tasks (Python, Rust, Java, JSON and a file edit), prose is three. Up to 800 tokens per answer, reasoning included, server-side rates weighted by tokens. One run per engine. Raw results: [now](citri/common-test.jsonl), [HIP and the 119K row](citri/speed.jsonl)
+500,000-token window, one stock 24 GB card, DFlash2 drafting. 26 December 2026, T=0, low reasoning, one user. Code is seven tasks (Python, Rust, Java, JSON and a file edit), prose is three. Up to 800 tokens per answer, reasoning included, server-side rates weighted by tokens. Two runs now, one for HIP. Raw results: [now](citri/common-test.jsonl), [HIP](citri/speed.jsonl), [our 24 December build on the same day](citri/common-test-24-dec-build.jsonl)
 
 **Custom inference setup by Enigma LABZ, built on [Citri](https://github.com/kazuho/citri-museglimmer15-rx7900xtx) by Kazuho Oku**, who wrote the Vulkan engine and its DFlash2 decoding (MIT). Both setups use the same [Unsloth UD-Q4_K_XL and DFlash2 Q4_K_M files](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/tree/2f2d818a542e31d00203291df69713c8fbbf11bf). **The KV formats differ**: Citri keeps 16-bit KV in 39 sliding layers and 4-bit KV in 13 full-attention layers, so the answers differ too. If you require Q8_0 KV, keep [HIP](#hip-with-q8_0-kv).
 
 | Our first test of 19 December, T=0 | Then, HIP | Now |
 |---|---:|---:|
-| Python / technical text, visible tok/s | 134.9 / 77.6 | **266.7 / 129.0** |
-| Reading 8K / 34K / 118K tokens, tok/s | 801 / 761 / 637 | **1,268 / 1,180 / 1,012** |
-| Peak VRAM | **20.8 GiB** | 23.3 GiB |
+| Python / technical text, visible tok/s | 134.9 / 77.6 | **329.2 / 154.3** |
+| Reading 8K / 34K / 118K tokens, tok/s | 801 / 761 / 637 | **1,339 / 1,230 / 1,029** |
+| Peak VRAM | 20.8 GiB | **19.9 GiB** |
 
-Same prompts and [`bench.py`](bench.py), 24 December, [raw rows](19-dec-test-now.jsonl).
+Same prompts and [`bench.py`](bench.py), 26 December, [raw rows](19-dec-test-now.jsonl).
 
 ## What we changed
 
+* **Newest, 26 December: code +27%, prose +26%, 3.4 GiB less VRAM.** We moved to [a newer Citri](https://github.com/kazuho/citri-museglimmer15-rx7900xtx/commit/986a3d5), where Kazuho Oku made the check of 16 drafted tokens much cheaper (about 22 ms in a short chat) and the memory plan smaller. Our tree of drafts and the 1,024-token batches run on top, in one patch: [`draft-tree.patch`](citri/draft-tree.patch). Two alternating runs at T=0: code 226 → 287 tok/s, prose 111 → 140, reading 1,165 → 1,226. Our tree was also 10% faster on code than the one in Citri 0.4.1 (287 against 261). On 60 plain questions about a 100K-token text it got 57 right, the previous build 56. The points below describe how the earlier builds got there, measured on those builds.
 * **Reading prompts, +21% at 30K and +16% at 119K** over our Citri build from 20 December. Attention used to be split across the whole 500K window, even the empty part. Now the splits follow the prompt. The prompt batch also grew from 512 to 1,024 tokens.
-* **A tree of drafts: prose +19%, code +8%.** The drafter used to propose one continuation. Now the fifteen proposals form a tree: one long chain where it is sure, several alternatives where it hesitates, and one pass of the model checks them all. Two alternating runs at T=0: prose 96.0 → 114.5 tok/s, code 200.8 → 216.9. Every token is still a plain sample of the target model, and the tree only decides which passes can be skipped, so the distribution stays the same at any temperature. [`draft-tree.patch`](citri/draft-tree.patch), [test](citri/draft_tree_test.rb). It replaces the length rule described next.
-* **Reading, another +6% at 30K and +8% at 119K.** Attention asks for the next keys and values while it multiplies the current ones, and matrix tiles are 64 rows tall when the driver runs these shaders in CU mode (that part is from Citri 0.1.3). [`prefill.patch`](citri/prefill.patch). The top 20 candidates were identical at 96 of 96 places in a long text.
+* **A tree of drafts: prose +19%, code +8%.** The drafter used to propose one continuation. Now the fifteen proposals form a tree: one long chain where it is sure, several alternatives where it hesitates, and one pass of the model checks them all. Two alternating runs at T=0: prose 96.0 → 114.5 tok/s, code 200.8 → 216.9. Every token is still a plain sample of the target model, and the tree only decides which passes can be skipped, so the distribution stays the same at any temperature. [`draft-tree.patch`](citri/draft-tree.patch), [test](citri/draft_tree_test.rb). It replaced the length rule described below.
+* **Reading, another +6% at 30K and +8% at 119K.** Attention asks for the next keys and values while it multiplies the current ones, and matrix tiles are 64 rows tall when the driver runs these shaders in CU mode (that part is from Citri 0.1.3). [`prefill.patch`](https://github.com/jarojarojaro-jaro/enigma-labz/blob/78f16405eb61d2fe8284bf642658a51639af95f5/muse-glimmer-1.5-30b/citri/prefill.patch). The top 20 candidates were identical at 96 of 96 places in a long text.
 * **Longer drafts.** The drafter forecasts 15 tokens, but the engine used 7. It now verifies up to 15 when the text accepts them, and picks the length from what recent text accepted. Over three seeds at T=0.7: **code 173 → 187 (+8%)**, of which JSON 211 → 253 and file edits 229 → 299. Python, Rust, Java and prose stayed about the same. The rule sees only tokens already drawn, so sampling keeps the target model's distribution.
-* **Cheaper long drafts, +10% on code, JSON and edits.** Before every matrix product the shader compiler took packed weights apart byte by byte and rebuilt them: 493 permutes for 32 products. [`whole-words.patch`](citri/whole-words.patch) assigns whole words instead. Checking 16 drafted tokens went from 31.7 to 26.8 ms with the same logits. The other points here were measured before it.
+* **Cheaper long drafts, +10% on code, JSON and edits.** Before every matrix product the shader compiler took packed weights apart byte by byte and rebuilt them: 493 permutes for 32 products. [`whole-words.patch`](https://github.com/jarojarojaro-jaro/enigma-labz/blob/78f16405eb61d2fe8284bf642658a51639af95f5/muse-glimmer-1.5-30b/citri/whole-words.patch) assigns whole words instead. Checking 16 drafted tokens went from 31.7 to 26.8 ms with the same logits. The other points here were measured before it.
 * **Faster follow-ups.** A new question about the same 30K-token text starts in **0.6 s instead of 7 s**, and a short chat in 0.37 s instead of 0.55 s. Short remainders no longer run a whole padded batch.
 * **Going back to a long chat.** Editing an earlier message or asking a side question used to throw away the end of the conversation. Now it stays in system RAM. On a 96K-token chat, first text after going back came in **1.8 s** after an edit and 2.0 s after a side question, against 100.6 s for reading it again. All answers were right. [Measurements](citri/branch.jsonl)
 * **Serving.** [Our API adapter](citri/server.rb) adds `/tokenize`, `/apply-template`, engine details in `/props` and required or named tool calls.
 
-The other engine changes are in [`speed.patch`](citri/speed.patch), the cache changes in [`live-fork.patch`](citri/live-fork.patch).
+The patches of the earlier builds are in the history of this repository, the cache changes in [`live-fork.patch`](citri/live-fork.patch).
 
 ## Near the end of the window
 
-One cold prompt of **407,136 tokens**, C++ sources with a service code hidden in the middle: read in 721 s (**564 tok/s** on average), and the code came back right. Follow-ups on the same text started in 3.1 s and wrote **61 tok/s** in code and English. Peak VRAM **23,888 MiB**. One run. A single retrieval test is not a general quality guarantee.
+One cold prompt of **407,136 tokens**, C++ sources with a service code hidden in the middle: read in 721 s (**564 tok/s** on average), and the code came back right. Follow-ups on the same text started in 3.1 s and wrote **61 tok/s** in code and English. Peak VRAM **23,888 MiB**. One run on the 24 December build or earlier. A single retrieval test is not a general quality guarantee.
 
 ## Build and launch
 

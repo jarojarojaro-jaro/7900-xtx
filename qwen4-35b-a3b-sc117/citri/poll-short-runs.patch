@@ -1,0 +1,78 @@
+diff --git a/src/compute.c b/src/compute.c
+index ff2905c..b36232f 100644
+--- a/src/compute.c
++++ b/src/compute.c
+@@ -3,6 +3,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <time.h>
+ 
+ #define MAX_TIMESTAMPS 8192
+ 
+@@ -42,6 +43,7 @@ struct Compute {
+     VkQueryPool timers;
+     float timestamp_ns;
+     uint32_t timed_dispatches;
++    VkFence done; /* the completion of runs that this arena starts */
+     char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
+ };
+ 
+@@ -49,6 +51,7 @@ void citri_free(Compute *c) {
+     if (!c) return;
+     if (c->device) {
+         vkDeviceWaitIdle(c->device);
++        vkDestroyFence(c->device, c->done, NULL);
+         vkDestroyQueryPool(c->device, c->timers, NULL);
+         vkDestroyCommandPool(c->device, c->commands, NULL);
+         vkDestroyDescriptorPool(c->device, c->descriptors, NULL);
+@@ -356,6 +359,8 @@ int citri_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t len
+     }
+     VkCommandPoolCreateInfo cp = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = family};
+     CHECK(vkCreateCommandPool(c->device, &cp, NULL, &c->commands));
++    VkFenceCreateInfo fence = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
++    CHECK(vkCreateFence(c->device, &fence, NULL, &c->done));
+     VkCommandBufferAllocateInfo ca = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+         .commandPool = c->commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+     CHECK(vkAllocateCommandBuffers(c->device, &ca, &c->cmd));
+@@ -742,6 +747,27 @@ void citri_local_copies(Compute *c, const VkBufferCopy *copies, uint32_t count)
+                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+ }
+ 
++static uint64_t now_ns(void) {
++    struct timespec t;
++    clock_gettime(CLOCK_MONOTONIC, &t);
++    return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
++}
++
++// A core that waits for the interrupt enters its deepest idle state, which
++// takes 0.3 to 0.4 ms to leave, at least twice a speculative round. Rounds end
++// well within POLL_NS, so they never sleep; a prompt batch sleeps after it.
++#define POLL_NS 30000000u
++static VkResult wait_run(Compute *c) {
++    for (uint64_t start = now_ns(); now_ns() - start < POLL_NS;) {
++        VkResult rc = vkGetFenceStatus(c->device, c->done);
++        if (rc != VK_NOT_READY) return rc;
++#if defined(__x86_64__)
++        __builtin_ia32_pause();
++#endif
++    }
++    return vkWaitForFences(c->device, 1, &c->done, VK_TRUE, UINT64_MAX);
++}
++
+ // Submit complete device-side schedules in order, with a single host wait for
+ // the result. A speculative round can restore, checkpoint and verify here.
+ static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps, uint32_t n) {
+@@ -759,8 +785,10 @@ static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps,
+         }
+     }
+     VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = total, .pCommandBuffers = cmds};
+-    VkResult rc = vkQueueSubmit(groups[0]->queue, 1, &submit, VK_NULL_HANDLE);
+-    return rc == VK_SUCCESS ? vkQueueWaitIdle(groups[0]->queue) : rc;
++    Compute *c = groups[0];
++    VkResult rc = vkResetFences(c->device, 1, &c->done);
++    if (rc == VK_SUCCESS) rc = vkQueueSubmit(c->queue, 1, &submit, c->done);
++    return rc == VK_SUCCESS ? wait_run(c) : rc;
+ }
+ 
+ int citri_run_chain(Compute **groups, uint32_t count, CitriMode mode) {

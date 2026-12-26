@@ -26,15 +26,15 @@ body>*{position:relative;z-index:1}
 footer{display:flex;justify-content:space-between;font-size:18px;color:#8e8a83;margin-top:12px}footer b{color:#edeae3;font-weight:650}
 </style>
 <div class="grid"></div>
-<footer><span>24 Dec 2026 vs our previous setup. One user, T=0, code: seven tasks. TTFT: time to first token.</span><span>Custom engine build by <b>enigmalabz</b></span></footer>
+<footer><span>26 Dec 2026 vs our previous setup. One user, T=0, code: seven tasks. TTFT: time to first token.</span><span>Custom engine build by <b>enigmalabz</b></span></footer>
 <script>
 // Rows of [label, unit, [note, before, now] per model]. For seconds, less is better. Conditions and raw files: README
 const MODELS=[['Qwen4 35B','450K window'],['Muse Glimmer 1.5 30B','500K window']];
 const ROWS=[
- ['Decode','tok/s',['code',299.9,398.9],['code',114.2,216.9]],
+ ['Decode','tok/s',['code',299.9,409.0],['code',114.2,287.3]],
  ['Decode, long','tok/s',['at 440K',227.1,254.6],['at 119K',60.7,94.4]],
- ['Prefill','tok/s',['32K prompt',4215,4963],['30K prompt',758.2,1176]],
- ['Prefill, long','tok/s',['440K prompt',3934,4885],['119K prompt',630.5,1002.8]],
+ ['Prefill','tok/s',['32K prompt',4215,4904],['30K prompt',758.2,1226]],
+ ['Prefill, long','tok/s',['440K prompt',3934,4885],['119K prompt',630.5,1029.1]],
  ['TTFT','s',['next question at 440K',1.37,.55],['new 30K prompt',40.0,25.9]]];
 const f=(n,u)=>u==='s'?n.toFixed(n<10?2:1):Math.round(n).toLocaleString('en-US');
 const g=(a,b)=>{const p=Math.round((b/a-1)*100);return (p<0?'−':'+')+Math.abs(p)+'%'};
@@ -42,5 +42,5 @@ const bar=(a,b,u,win)=>{const m=Math.max(a,b),i=`<i style="width:${100*a/m}%"></
 const nums=([note,a,b],u)=>`<div class="nums"><em>${f(a,u)} →</em> ${f(b,u)}<small>${u}</small><small>${note}</small></div>`;
 document.querySelector('.grid').innerHTML=`<div class="card">One <b>RX 7900 XTX</b></div>`+MODELS.map(([n,c])=>`<div class="name">${n}<small>${c}</small></div>`).join('')+
 ROWS.map(([l,u,...m],k)=>k?`<div class="lab">${l}</div>`+m.map(c=>{const win=u==='s'?c[2]<c[1]:c[2]>c[1]*1.03;return `<div class="cell">${nums(c,u)}<b class="${win?'':'flat'}">${g(c[1],c[2])}</b>${bar(c[1],c[2],u,win)}</div>`}).join('')
- :`<div class="lab top" style="font-size:40px">${l}</div>`+m.map(c=>`<div class="hero"><div class="pct">${g(c[1],c[2])}</div>${nums(c,u)}${bar(c[1],c[2],u,true)}</div>`).join('')).join('');
+ :`<div class="lab top" style="font-size:40px">${l}</div>`+m.map(c=>`<div class="hero"><div class="pct"${g(c[1],c[2]).length>4?' style="font-size:172px;line-height:180px"':""}>${g(c[1],c[2])}</div>${nums(c,u)}${bar(c[1],c[2],u,true)}</div>`).join('')).join('');
 </script></html>

@@ -1,18 +1,5 @@
-diff --git a/diagnostics/muse-components b/diagnostics/muse-components
-index 5ef7d86..e9fe28e 100755
---- a/diagnostics/muse-components
-+++ b/diagnostics/muse-components
-@@ -139,7 +139,7 @@ def measure(mode, target_path, draft_path)
-       t = clock
-       v.verify(ids.last(width))
-       elapsed = clock - t
--      v.commit(1)
-+      v.commit([0])
-       elapsed
-     end.drop(10)) * 1e3
-   end
 diff --git a/ext/citri/engine/museglimmer15/rx7900xtx/shaders.mk b/ext/citri/engine/museglimmer15/rx7900xtx/shaders.mk
-index 7bcdd30..5ea7121 100644
+index 9fa2e45..bf470cf 100644
 --- a/ext/citri/engine/museglimmer15/rx7900xtx/shaders.mk
 +++ b/ext/citri/engine/museglimmer15/rx7900xtx/shaders.mk
 @@ -15,7 +15,7 @@ build/iq-tables.bin: build/iq-tables
@@ -21,10 +8,10 @@ index 7bcdd30..5ea7121 100644
  # The kernels Muse Glimmer loads (see lib/citri/engine/museglimmer15/rx7900xtx).
 -SHADERS = decode_muse decode_muse_prompt dflash2_top16 muse_attention muse_attention_prompt muse_features \
 +SHADERS = decode_muse decode_muse_prompt dflash2_top16 muse_attention muse_attention_prompt muse_commit_path muse_features \
-     muse_expand_codes muse_matrix_f16 muse_matrix_f16_swiglu muse_matrix_int8 muse_matrix_int8_64 muse_matrix_swiglu muse_matrix_swiglu_64 muse_norm_scalar muse_prompt_attention muse_prompt_attention4 muse_prompt_attention4_short \
-     muse_prompt_attention_full muse_prompt_attention_full_short muse_prompt_attention_short muse_selector muse_verify_f16 muse_verify_int8 \
-     muse_verify_rows2 muse_verify_rows4 muse_verify_rows8 muse_verify_rows16 muse_verify_rows_swiglu2 muse_verify_rows_swiglu4 muse_verify_rows_swiglu8 muse_verify_rows_swiglu16 \
-@@ -38,6 +38,9 @@ build/muse_attention.spv: shaders/muse_attention.comp shaders/token_dispatch.gls
+     muse_expand_codes muse_matrix_f16 muse_matrix_f16_swiglu muse_matrix_int8 muse_matrix_int8_64 muse_matrix_swiglu muse_matrix_swiglu_64 muse_norm muse_norm_scalar muse_prompt_attention muse_prompt_attention4 muse_prompt_attention4_short \
+     muse_prompt_attention_full muse_prompt_attention_full_short muse_prompt_attention_short muse_rows1 muse_rows2 muse_rows4 muse_rows8 muse_rows_swiglu1 muse_rows_swiglu2 muse_rows_swiglu4 muse_rows_swiglu8 muse_selector muse_verify_f16 muse_verify_int8 \
+     muse_verify_rows2 muse_verify_rows4 muse_verify_rows8 muse_verify_rows_swiglu2 muse_verify_rows_swiglu4 muse_verify_rows_swiglu8 \
+@@ -43,6 +43,9 @@ build/muse_attention.spv: shaders/muse_attention.comp shaders/token_dispatch.gls
  build/muse_attention_prompt.spv: shaders/muse_attention.comp shaders/token_dispatch.glsl | build
  	glslc --target-env=vulkan1.3 -DPROMPT -O $< -o $@
  
@@ -35,7 +22,7 @@ index 7bcdd30..5ea7121 100644
  	glslc --target-env=vulkan1.3 -O $< -o $@
  
 diff --git a/lib/citri/engine/museglimmer15/rx7900xtx/dflash2.rb b/lib/citri/engine/museglimmer15/rx7900xtx/dflash2.rb
-index 5ba659e..a17d5ba 100644
+index 83e88ac..99ee313 100644
 --- a/lib/citri/engine/museglimmer15/rx7900xtx/dflash2.rb
 +++ b/lib/citri/engine/museglimmer15/rx7900xtx/dflash2.rb
 @@ -1,5 +1,6 @@
@@ -45,87 +32,34 @@ index 5ba659e..a17d5ba 100644
  
  class Citri::Engine::MuseGlimmer15::RX7900XTX
    module DFlash2
-@@ -60,121 +61,86 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
-       def cost(n) = @cost[n] || @unit*RELATIVE_COST.fetch(n)
-     end
+@@ -69,6 +70,97 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+     MIN_SURVIVAL = 0.1
+     LONG_SURVIVAL = 0.5
  
--    # How many proposals a round drafts and verifies, up to the whole block.
--    # Verifying one to eight rows costs nearly the same and ten to sixteen a
--    # step more, so long drafts pay only on text that accepts them. Drafting
--    # greedily, the count may depend on the whole path. When sampling, the
--    # decision to draw another proposal may depend only on the tokens drawn
--    # before it, or the retained draws would no longer follow q.
--    class BlockWindow
--      SHORT, LONG = 7, 15
--      COUNTS = [*0..7, 9, 11, 13, 15].freeze
--      # Milliseconds of a round on the RX 7900 XTX with a short forecast; a
--      # long one takes FORECAST more. All are learned online.
--      ROUND = {0=>27.0, 1=>27.6, 2=>27.9, 3=>28.1, 4=>29.6, 5=>29.8, 6=>29.9, 7=>30.0, 9=>31.9, 11=>32.1, 13=>32.1, 15=>32.2}.freeze
--      FORECAST = 0.9
--      LONG_AFTER = 2.0 # recent accepted proposals per round that make a long forecast pay
--      AHEAD = 0.8      # confidence assumed for proposals not reached yet
--      SHARPEN = 0.85   # draft temperature relative to the target's
--      attr_reader :size
--
--      def initialize(greedy)
--        @greedy = greedy
--        @hits, @seen = Array.new(8, 0.0), Array.new(8, 0.0)
--        @cost = {}
--        @unit = 1e-3
--        @recent = 0.0
--      end
--
--      def greedy? = @greedy
--
--      def start
--        @size = @recent >= LONG_AFTER ? LONG : SHORT
--        @survival = @expected = 1.0
--        @confidences = []
--        @until = 0
--      end
--
--      # Whether to draw one more proposal, whose distribution has confidence p.
--      def draw?(p)
--        at = @confidences.size
--        if at == @until
--          return false unless at < @size && worth_more?(at, p)
--          @until = COUNTS.find { |n| n > at }
--        end
--        @survival *= keep(p)
--        @expected += @survival
--        @confidences << p
--        true
--      end
--
--      # The count for a path drawn to the end.
--      def choose(confidences)
--        survival = expected = 1.0
--        best, count = 1.0 / cost(0), 0
--        confidences.each_with_index do |p, i|
--          survival *= keep(p)
--          expected += survival
--          next unless COUNTS.include?(i+1) && (rate = expected / cost(i+1)) > best
--          best, count = rate, i+1
 +    # The draft of a sixteen-row round: the anchor and the fifteen tokens most
 +    # likely to be committed, as a tree. Where the drafter is sure it is one
 +    # long chain; where it hesitates, several candidates share a position.
 +    # Always sixteen rows, because they cost the target 2 ms more than eight.
++    # A forecast scores the first seven depths; the tree asks for the other
++    # eight only when a path that is likely enough to need them gets there.
 +    class Tree
 +      # The selector's scores overstate its confidence. This temperature gives
 +      # the most tokens per round at target temperatures 0 to 1.
 +      TEMPERATURE = 1.5
 +      CANDIDATES = MuseDrafter::CANDIDATES
 +      ROW_BYTES = 4*MuseDrafter::LATTICE_WORDS
++      # Scoring the other depths takes about 3% of a round, a sixth of a token.
++      REST_CHANCE = Float(ENV.fetch('CITRI_REST_CHANCE', '0.25'))
 +
 +      # Rows in the order they are verified: ids[0] is the anchor, and row i
 +      # continues row parents[i] < i.
 +      attr_reader :ids, :parents
 +
-+      # raw: the lattice of the next depth tokens. Each step adds the child
-+      # with the best chance of being reached: the product of the scores'
-+      # probabilities along its path.
-+      def initialize(anchor, raw, depth, size)
-+        @raw, @depth = raw, depth
++      # raw: the lattice's first depths; the block returns the others. Each
++      # step adds the child with the best chance of being reached: the product
++      # of the scores' probabilities along its path.
++      def initialize(anchor, raw, size, &rest)
++        @raw, @depth = raw, raw.bytesize/ROW_BYTES
 +        @columns = []
 +        ids, parents, levels, first = [anchor], [nil], [0], {}
 +        frontier = [candidate(0, 0, 0, 1.0)]
@@ -141,24 +75,16 @@ index 5ba659e..a17d5ba 100644
 +          if rank+1 < CANDIDATES
 +            frontier << [reach*choices[rank+1].first, parent, choices, rank+1, reach]
 +          end
-+          frontier << candidate(row, levels[row], column, chance) if levels[row] < depth
-         end
--        @confidences = confidences.first(count)
--        count
++          if levels[row] == @depth && rest && chance >= REST_CHANCE
++            @raw += rest.call
++            @depth = @raw.bytesize/ROW_BYTES
++            rest = nil
++          end
++          frontier << candidate(row, levels[row], column, chance) if levels[row] < @depth
++        end
 +        likeliest_first(ids, parents, first)
-       end
- 
--      def observe(accepted, seconds)
--        n = @confidences.size
--        @cost[[@size, n]] = 0.8*cost(n) + 0.2*seconds
--        @unit = 0.9*@unit + 0.1*seconds/seed(n)
--        @recent = 0.6*@recent + 0.4*accepted
--        @hits.map! { |v| v*0.97 }
--        @seen.map! { |v| v*0.97 }
--        # After the first rejection, later rows have a different history.
--        @confidences.first(accepted+1).each_with_index do |p, i|
--          @seen[bucket(p)] += 1
--          @hits[bucket(p)] += 1 if i < accepted
++      end
++
 +      # The rows the target commits, from the anchor down, and the token after
 +      # them. Every token is a plain sample of the target's distribution; a
 +      # row only saves the pass that would have computed what follows it. So
@@ -171,19 +97,11 @@ index 5ba659e..a17d5ba 100644
 +          return [path, id, sampling] unless row
 +          sampling = sampling.after_token(id)
 +          path << row
-         end
-       end
- 
-       private
- 
--      def worth_more?(at, p)
--        survival, expected, best = @survival, @expected, 0.0
--        at.upto(@size-1) do |i|
--          survival *= i == at ? keep(p) : AHEAD
--          expected += survival
--          best = [best, expected / cost(i+1)].max if COUNTS.include?(i+1)
--        end
--        best > @expected / cost(at)
++        end
++      end
++
++      private
++
 +      # A frontier entry: the best child of a row that chose this column of
 +      # the level before, reached with the given probability.
 +      def candidate(row, level, column, reach)
@@ -193,33 +111,8 @@ index 5ba659e..a17d5ba 100644
 +        sum = weights.sum
 +        choices = weights.each_with_index.map { |w, i| [w/sum, i] }.sort_by { |p, _| -p }
 +        [reach*choices.first.first, row, choices, 0, reach]
-       end
- 
--      # Confidence overstates acceptance; correct it by what this text accepted.
--      def keep(p) = (@hits[bucket(p)] + 6*p**1.4) / (@seen[bucket(p)] + 6)
--      def bucket(p) = [(p*8).to_i, 7].min
--      def seed(n) = ROUND.fetch(n) + (@size == LONG ? FORECAST : 0)
--      def cost(n) = @cost[[@size, n]] || @unit*seed(n)
--    end
--
--    def self.propose_block(handle, pos, anchor, window, sampling, rng)
--      window.start
--      raw = handle.lattice(pos, anchor, window.size)
--      predecessor = 0
--      proposals, confidences = [], []
--      window.size.times do |i|
--        ids = raw.byteslice(i*1088, 64).unpack('e16').map(&:to_i)
--        logits = raw.byteslice(i*1088+64*(1+predecessor), 64).unpack('e16')
--        confidence = Sampling.distribution(ids, logits, 1.0).values.max
--        break unless window.greedy? || window.draw?(confidence)
--        confidences << confidence
--        # Any q keeps the target distribution. A sharper one inside the
--        # target's nucleus overlaps it more, so more proposals survive.
--        q = Sampling.nucleus(ids, logits, sampling.temperature*BlockWindow::SHARPEN, sampling.top_p)
--        id = Sampling.draw(q, rng)
--        predecessor = ids.index(id)
--        proposals << [id, q]
--        sampling = sampling.after_token(id)
++      end
++
 +      def column_ids(level) = @columns[level] ||= @raw.byteslice(level*ROW_BYTES, 4*CANDIDATES).unpack('e*').map(&:to_i)
 +
 +      # The likeliest path takes the first rows, so that its K/V are in place
@@ -231,16 +124,17 @@ index 5ba659e..a17d5ba 100644
 +        place = order.each_with_index.to_h
 +        @ids = ids.values_at(*order)
 +        @parents = parents.values_at(*order).map { |row| row && place[row] }
-       end
--      window.greedy? ? proposals.first(window.choose(confidences)) : proposals
-     end
- 
-     def self.propose(handle,pos,anchor,width,sampling,rng,min_confidence,adaptive=nil)
++      end
++    end
++
+     def self.propose(handle,pos,anchor,width,sampling,rng,min_survival,adaptive=nil)
+       raw = handle.lattice(pos,anchor)
+       predecessor = 0
 diff --git a/lib/citri/engine/museglimmer15/rx7900xtx/muse_drafter.rb b/lib/citri/engine/museglimmer15/rx7900xtx/muse_drafter.rb
-index 47e34d2..86406f8 100644
+index f28a8d2..98e1194 100644
 --- a/lib/citri/engine/museglimmer15/rx7900xtx/muse_drafter.rb
 +++ b/lib/citri/engine/museglimmer15/rx7900xtx/muse_drafter.rb
-@@ -125,13 +125,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+@@ -116,13 +116,13 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
      end
  
      def meta(key) = @model.metadata.fetch("dflash.#{key}")
@@ -253,14 +147,26 @@ index 47e34d2..86406f8 100644
        raise 'the drafter has no previous group' if previous
 -      Compute.inputs(ctx, [[@input*4, @emb*4], [@position*4, width*4], [@gather*4, 8], [@inject_position*4, width*4], [@anchor*4, 4]])
 +      Compute.inputs(ctx, [[@input*4, @emb*4], [@position*4, width*4], [@gather*4, (1+BLOCK)*4], [@inject_position*4, width*4], [@anchor*4, 4]])
-       dispatches.each { |kernel, params, groups, n, independent| record_grid(ctx, kernel, params, groups, n, independent) }
+       record_grids(ctx, dispatches)
      end
-     def noncausal? = true
+ 
 diff --git a/lib/citri/engine/museglimmer15/rx7900xtx/muse_glimmer.rb b/lib/citri/engine/museglimmer15/rx7900xtx/muse_glimmer.rb
-index a4065bf..15c7c93 100644
+index e6eb6bf..79fd65f 100644
 --- a/lib/citri/engine/museglimmer15/rx7900xtx/muse_glimmer.rb
 +++ b/lib/citri/engine/museglimmer15/rx7900xtx/muse_glimmer.rb
-@@ -50,10 +50,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+@@ -29,8 +29,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+     LAYERS_PER_GROUP = 8
+     # Sliding-window caches hold this many positions beyond the window, so
+     # that rows written ahead (verification, prompt batches) overwrite none of
+-    # the positions an earlier row still sees.
+-    RING_SLACK = 512
++    # the positions an earlier row still sees. It is also the prompt batch: a
++    # multiple of 128 (512 takes less VRAM and reads prompts slower).
++    RING_SLACK = Integer(ENV.fetch('CITRI_PREFILL_BATCH', '1024'))
+ 
+     # Prompt attention tiles cover this many positions.
+     PROMPT_TILE = 2048
+@@ -59,10 +60,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
        mark_independent_projections
      end
  
@@ -279,7 +185,7 @@ index a4065bf..15c7c93 100644
          unique = history.uniq
          unique.fill(0xffffffff, unique.size...Sampling::HISTORY)
        end
-@@ -159,6 +163,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+@@ -190,6 +195,9 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
      def prompt_attention_waves = 8
      def prompt_attention_kernel = 'muse_prompt_attention'
      def noncausal? = false
@@ -289,7 +195,36 @@ index a4065bf..15c7c93 100644
  
      PROMPT_SHADERS = %w[decode_muse_prompt muse_attention_prompt prepare_prompt].freeze
      def prompt_shader(kernel) = PROMPT_SHADERS.fetch(kernel)
-@@ -498,7 +505,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+@@ -503,7 +511,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+         @expanded ||= reserve(@batch * [meta('feed_forward_length'), @emb].max / 2)
+       end
+       @gate_up_rows = {}
+-      @swiglu_stats = {}
++      # The widest schedule comes first, and narrower ones reuse its buffers.
++      @swiglu_stats ||= {}
+       @verify_peaks = {}
+       # Attention partials outlive this schedule's preparation: schedules
+       # with the same stride and slot count (the verification widths, all
+@@ -515,7 +524,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+         if kernel == 1
+           stride = prompt_partial_stride(args)
+           slots = prompt_partial_slots(stride)
+-          @prompt_partials[[stride, slots]] ||= begin
++          # A narrower prompt schedule borrows a wider one's buffer.
++          @prompt_partials[[stride, slots]] ||= @prompt_partials.find { |(s, n), _| s == stride && n > slots && slots > 16 }&.last || begin
+             buffer = reserve(stride * slots)
+             @strides[buffer] = stride
+             @partial_slots[buffer] = slots
+@@ -553,7 +563,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+         # The drafter's 4-wave kernels keep #2's measured scope (8 waves).
+         # Prompt batches over a full cache use one kernel with every driver.
+         short = @batch <= 16 || (MuseGlimmer.register_queries? && prompt_attention_waves == 8 && !ring.zero?)
+-        kernel = prompt_kernel(short ? "#{kernel}_short" : kernel, [0, 0])
++        kernel = prompt_kernel(short ? "#{kernel}_short" : kernel, [tree_inputs.empty? ? 0 : 1, 0])
+         collect = merge.dup
+         collect[1], collect[6], collect[7] = partial, tiles, split
+         if @batch <= 16 || written_splits?(args)
+@@ -564,7 +574,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
          end
          (0...@batch).step(slots) do |first|
            count = [slots, @batch-first].min
@@ -298,7 +233,7 @@ index a4065bf..15c7c93 100644
            # Up to eight tokens, a short kernel's wave covers two query heads.
            head_groups = heads_total/prompt_attention_waves/(@batch <= 8 ? 2 : 1)
            @prompt_dispatches << [kernel, params.fill(0, params.size...16).pack('L16'), [tiles, head_groups], (count+15)/16]
-@@ -716,8 +723,10 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+@@ -777,8 +787,11 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
        cache
      end
  
@@ -307,10 +242,11 @@ index a4065bf..15c7c93 100644
 +    # use them.
      def layer_input(h, layer); end
 +    def attention_caches(k, v, ring, blocks); end
++    def rope_position = @position
  
      def head_input(x) = input_norm(x, nil, 'output_norm').last
      def rms_eps = meta('attention.layer_norm_rms_epsilon')
-@@ -740,11 +749,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+@@ -801,11 +814,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
        @dispatches.last[3] = true
        qrot, krot = [[q, heads, 'q'], [k, kvheads, 'k']].map do |vec, n, name|
          y = alloc(dim * n)
@@ -325,7 +261,7 @@ index a4065bf..15c7c93 100644
        # the merge short while about 96 tiles per group of eight query heads
        # stay busy.
 diff --git a/lib/citri/engine/museglimmer15/rx7900xtx/muse_speculative.rb b/lib/citri/engine/museglimmer15/rx7900xtx/muse_speculative.rb
-index ef5c9ef..0ba1aac 100644
+index 3c65b29..38829c9 100644
 --- a/lib/citri/engine/museglimmer15/rx7900xtx/muse_speculative.rb
 +++ b/lib/citri/engine/museglimmer15/rx7900xtx/muse_speculative.rb
 @@ -71,14 +71,21 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
@@ -352,7 +288,7 @@ index ef5c9ef..0ba1aac 100644
      # The forecast for the block at pos..pos+15 that starts with the anchor,
      # as dflash2.comp's lattice rows: sixteen candidates and 256 scores per
      # proposal row.
-@@ -100,12 +107,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+@@ -109,12 +116,12 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
      private
  
      def forecast(rows, pos, anchor, mode = 1)
@@ -367,53 +303,30 @@ index ef5c9ef..0ba1aac 100644
 +      @arena[@graph.gather*4, 4*(1+sources.size)] = [sources.size, *sources].pack('L<*')
        @arena[@graph.inject_position*4, 4*MuseDrafter::BLOCK] = injected.pack('L<*')
        @arena[@graph.position*4, 4*MuseDrafter::BLOCK] = (pos...pos+MuseDrafter::BLOCK).to_a.pack('L<*')
-       if mode != MuseDrafter::INJECT_MODE
-@@ -122,11 +129,15 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+       if mode == 1
+@@ -131,8 +138,8 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
  
    # The DFlash2 rounds after the first sampled token (the anchor): the
    # drafter forecasts a block after each anchor, and the target verifies
--  # the anchor and up to width-1 proposals in one pass (at width 16, as many
--  # as DFlash2::BlockWindow finds worthwhile). Yields each emitted
--  # token, at most limit, and stops at an end-of-generation token. The
--  # anchor's deferred injection must be pending in the drafter.
+-  # the anchor and up to width-1 proposals in one pass (seven, or in a long
+-  # round up to fifteen: see DFlash2::LONG_SURVIVAL). Yields each emitted
 +  # the anchor and up to width-1 proposals in one pass (at width 16, a
-+  # DFlash2::Tree of them). Yields each emitted token, at most limit, and
-+  # stops at an end-of-generation token. The anchor's deferred injection must
-+  # be pending in the drafter.
++  # DFlash2::Tree of them). Yields each emitted
+   # token, at most limit, and stops at an end-of-generation token. The
+   # anchor's deferred injection must be pending in the drafter.
    module MuseDFlash
-+    # Recent accepted proposals per round that make a forecast of the whole
-+    # block pay over one of its first seven.
-+    LONG_AFTER = 2.0
-+
-     def self.decode(v, d, vocab, anchor, limit, capacity, width, sampling, rng, draft_rng, confidence)
-       clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
-       rounds = emitted = proposed = accepted = 0
-@@ -137,39 +148,51 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
-         emitted += 1
-         emitted < limit
-       end
--      window = DFlash2::BlockWindow.new(sampling.greedy_throughout?) if width == MuseDrafter::BLOCK
-+      recent = 0.0
-       live = emit.call(anchor)
-       while live
--        started = clock.call
-         sampling = sampling.after_token(anchor)
+@@ -152,26 +159,39 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
          pos = v.position
          t = clock.call
--        proposals = if pos+width > capacity then []
--                    elsif window then DFlash2.propose_block(d, pos, anchor, window, sampling, draft_rng)
--                    else DFlash2.propose(d, pos, anchor, width, sampling, draft_rng, confidence)
--                    end
+         fits = [width, 8].find { |w| w <= width && pos+w <= capacity }
+-        proposals = fits ? DFlash2.propose(d, pos, anchor, fits, sampling, draft_rng, min_survival) : []
 +        tree = nil
 +        proposals = []
-+        if pos+width > capacity
-+          ids = [anchor]
-+        elsif width == MuseDrafter::BLOCK
-+          depth = recent >= LONG_AFTER ? MuseDrafter::PROPOSALS : MuseDrafter::SHORT
-+          tree = DFlash2::Tree.new(anchor, d.lattice(pos, anchor, depth), depth, width)
++        if fits == MuseDrafter::BLOCK
++          tree = DFlash2::Tree.new(anchor, d.lattice(pos, anchor), fits) { d.rest_lattice }
 +          ids = tree.ids
 +        else
-+          proposals = DFlash2.propose(d, pos, anchor, width, sampling, draft_rng, confidence)
++          proposals = DFlash2.propose(d, pos, anchor, fits, sampling, draft_rng, min_survival) if fits
 +          ids = [anchor, *proposals.map(&:first)]
 +        end
          elapsed[:draft] += clock.call-t
@@ -447,19 +360,15 @@ index ef5c9ef..0ba1aac 100644
 -        proposals.first(good).each { |id, _| live = emit.call(id); break unless live }
 +        accepted += path.size-1
 +        proposed += ids.size-1
-+        recent = 0.6*recent + 0.4*(path.size-1)
 +        path.drop(1).each { |row| live = emit.call(ids[row]); break unless live }
          anchor = next_id
          live = emit.call(anchor) if live
--        window&.observe(good, clock.call-started) if pos+width <= capacity
        end
-       [rounds, emitted, proposed, accepted, elapsed]
-     end
 diff --git a/lib/citri/engine/museglimmer15/rx7900xtx/muse_verifier.rb b/lib/citri/engine/museglimmer15/rx7900xtx/muse_verifier.rb
-index d4311a6..ff04f7c 100644
+index baf92a1..33b8fc3 100644
 --- a/lib/citri/engine/museglimmer15/rx7900xtx/muse_verifier.rb
 +++ b/lib/citri/engine/museglimmer15/rx7900xtx/muse_verifier.rb
-@@ -9,13 +9,20 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+@@ -9,9 +9,22 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
    # Rows that fail verification leave K/V beyond the committed position,
    # which later rows overwrite: the sliding-window rings hold RING_SLACK
    # positions past the window for that.
@@ -467,21 +376,31 @@ index d4311a6..ff04f7c 100644
 +  # has the rotary position of its depth and sees only its ancestors. When
 +  # the committed path skips rows, COMMIT_MODE moves its K/V together.
    class MuseVerifierGraph < MuseGlimmer
-     WIDTH_MODES = {2=>2, 3=>16, 4=>3, 5=>17, 6=>18, 7=>19, 8=>4, 10=>5, 12=>6, 14=>7, 16=>8}.freeze
-     # Prompt remainders run on narrower prompt schedules instead of padding a
-     # whole batch: width => mode. With split temporaries (a SharedRegion) the
-     # prefill workspace must stay private to the one prompt schedule.
-     TAIL_MODES = {128=>9, 256=>10, 512=>11}.freeze
+     WIDTH_MODES = {2=>2, 3=>16, 4=>3, 5=>17, 6=>18, 7=>19, 8=>4, 16=>20}.freeze
 -    attr_reader :tap
++    # Prompt remainders run on narrower prompt schedules instead of padding a
++    # whole batch: width => mode. With split temporaries (a SharedRegion) the
++    # prefill workspace must stay private to the one prompt schedule.
++    TAIL_MODES = {128=>9, 256=>10, 512=>11}.freeze
 +    COMMIT_MODE = 12
 +    MAX_ROWS = WIDTH_MODES.keys.max
 +    # The input words of each row's rotary position and its ancestors, and of
 +    # the path COMMIT_MODE reads (nil in the head's graph).
 +    attr_reader :tap, :depth, :ancestors, :path
++
++    def tail_modes = @layers_empty || @split_temporaries ? {} : TAIL_MODES.select { |width, _| width < @batch }
  
-     def tail_modes = @layers_empty || @split_temporaries ? {} : TAIL_MODES.select { |width, _| width < @batch }
+     def verification_times(ctx, width) = prompt_times(ctx, *@verify.fetch(width))
  
-@@ -62,6 +69,24 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+@@ -41,6 +54,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+ 
+     def initialize(model, layers, capacity, taps: [], **kwargs)
+       @tap_layers = taps
++      @layers_empty = layers.to_a.empty?
+       super(model, layers, capacity, **kwargs)
+     end
+ 
+@@ -95,6 +109,24 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
      def relocate_extra_inputs(resolve)
        super
        @tap = resolve.call(@tap) if @tap
@@ -506,7 +425,16 @@ index d4311a6..ff04f7c 100644
      end
  
      # The prefill schedule's own workspace and parameters (words first...last),
-@@ -82,6 +107,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+@@ -107,13 +139,15 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+       @prefill_span = @last_prompt_span
+       main = [@prompt_base, @prompt_params, @prompt_dispatches]
+       @verify = {}
+-      WIDTH_MODES.each_key do |width|
++      @extra_modes = WIDTH_MODES.merge(tail_modes)
++      @extra_modes.each_key do |width|
+         @batch = width
+         super
+         @verify[width] = [@prompt_base, @prompt_params, @prompt_dispatches]
        end
        @batch = widest
        @prompt_base, @prompt_params, @prompt_dispatches = main
@@ -514,7 +442,13 @@ index d4311a6..ff04f7c 100644
      end
  
      # What only the prefill schedule reads, as words first...last: its span
-@@ -128,6 +154,14 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+@@ -155,11 +189,19 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+     def record_extra_schedules(ctx, previous, readback)
+       super
+       @verify.each do |width, (_, _, dispatches)|
+-        Compute.check(Compute.begin_extra(ctx, WIDTH_MODES.fetch(width)-2))
++        Compute.check(Compute.begin_extra(ctx, @extra_modes.fetch(width)-2))
+         record_prompt_rows(ctx, previous, width, dispatches)
          Compute.output(ctx, @output*4, width*@output_size*4) if readback
          Compute.check(Compute.finish(ctx))
        end
@@ -529,7 +463,15 @@ index d4311a6..ff04f7c 100644
      end
    end
  
-@@ -191,6 +225,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+@@ -209,6 +251,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+       @width = model.metadata.fetch('muse-glimmer.embedding_length')
+       @capacity = capacity
+       @chain = active.map { |_, ctx, _| ctx }
++      @tail_widths = active.first.first.tail_modes.keys.sort
+       @taps = active.filter_map { |g, ctx, _| [ctx, g.tap] if g.tap }
+       raise 'expected five feature taps or none' unless @taps.empty? || @taps.size == 5
+       @ring = ring
+@@ -222,6 +265,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
      def kv_bytes(tokens) = @active.sum { |g, _, _| g.kv_bytes(tokens) }
  
      def transfer_kv(tokens, kv, stored_tokens = nil)
@@ -537,7 +479,7 @@ index d4311a6..ff04f7c 100644
        pos = 0
        @active.each { |g, ctx, _| pos = g.transfer_kv(ctx, tokens, kv, stored_tokens, pos) }
      end
-@@ -198,6 +233,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+@@ -229,6 +273,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
      # The sliding-window rings (and the groups' other state) at the current
      # position, as [states, nil] for the prompt cache.
      def snapshot
@@ -545,7 +487,7 @@ index d4311a6..ff04f7c 100644
        Compute.check(Compute.run_chain(@chain, @active.size-1, Compute::SAVE_STATE))
        [@active[0...-1].flat_map { |g, _, arena| Compute.read_state(arena, g.state_ranges) }, nil]
      end
-@@ -207,6 +243,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+@@ -238,6 +283,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
      # by the causal bound until new tokens overwrite them.
      def rewind(position, snapshot)
        raise ArgumentError, "missing checkpoint at #{position}" if position.positive? && !snapshot
@@ -553,20 +495,69 @@ index d4311a6..ff04f7c 100644
        states, = snapshot
        reader = states&.each
        @active[0...-1].each do |g, _, arena|
-@@ -300,26 +337,44 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
-       row
+@@ -257,20 +303,22 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+ 
+     # Prompt batches of the full width, the last one padded by repeating
+     # its last position, which writes no K/V. With tails: true, a remainder
+-    # shorter than TAIL_BATCH runs as verification-width rows (8 at a time,
+-    # then the rest) instead of a padded batch. Yields each run's position
+-    # and token count before the next run replaces its features.
+-    TAIL_BATCH = 64
++    # runs on narrower schedules (see run_width), and one shorter than
++    # TAIL_BATCH as verification-width rows (the widest first) instead of a
++    # padded batch. Yields each run's position and token count before the next
++    # run replaces its features.
++    TAIL_BATCH = 80
+     def prefill(ids, tails: false)
+       raise RangeError, 'prompt exceeds context' if @position+ids.size > @capacity
+       offset = 0
+       while offset < ids.size
+         rest = ids.size-offset
+         batched = !tails || rest >= TAIL_BATCH
+-        n = [rest, batched ? @batch : 8].min
++        width = !batched ? row_run(rest) : tails ? run_width(rest) : @batch
++        n = [rest, width].min
+         slice = ids.slice(offset, n)
+         if batched
+-          forward(slice, 1, false, pad: @batch)
++          forward(slice, width == @batch ? 1 : MuseVerifierGraph::TAIL_MODES.fetch(width), false, pad: width)
+         else
+           forward(slice, n == 1 ? 0 : MuseVerifierGraph::WIDTH_MODES.fetch(n), false)
+         end
+@@ -281,6 +329,18 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+       end
      end
  
--    # Rows describe the distribution after each input (anchor first).
++    # The prompt schedule for a remainder: the narrowest one that holds it
++    # when it is at least 70% full, else the widest one it fills.
++    def run_width(rest)
++      return @batch if rest >= @batch
++      widths = @tail_widths + [@batch]
++      up = widths.find { |w| w >= rest }
++      down = widths.reverse.find { |w| w <= rest }
++      down.nil? || rest*10 >= up*7 ? up : down
++    end
++
++    def row_run(rest) = [1, *MuseVerifierGraph::WIDTH_MODES.keys].select { |w| w <= rest && w <= widest }.max
++
+     # Before prefilling after the drafter used the shared region: the
+     # groups' prefill parameters and zeroed buffers.
+     def restore_prefill_images
+@@ -321,27 +381,45 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+     end
+ 
+     # Rows describe the distribution after each input (anchor first). Nine to
+-    # fifteen inputs run as sixteen rows, which repeat the last position.
 -    def verify(ids)
-+    # Rows describe the distribution after each input (anchor first). With
++    # fifteen inputs run as sixteen rows, which repeat the last position. With
 +    # parents, the ids after the anchor form a tree: parents[i] is the earlier
 +    # row that row i continues.
 +    def verify(ids, parents = nil)
-       raise ArgumentError, "no verification width #{ids.size}" unless ids.size == 1 || MuseVerifierGraph::WIDTH_MODES.key?(ids.size)
+       raise ArgumentError, 'verification widths are 1 to 16' unless ids.size.between?(1, 16)
        @pending = [@position, ids.dup]
--      rows = forward(ids, ids.size == 1 ? 0 : MuseVerifierGraph::WIDTH_MODES.fetch(ids.size), true)
-+      rows = forward(ids, ids.size == 1 ? 0 : MuseVerifierGraph::WIDTH_MODES.fetch(ids.size), true, parents: parents)
+       width = ids.size > 8 ? 16 : ids.size
+-      rows = forward(ids, width == 1 ? 0 : MuseVerifierGraph::WIDTH_MODES.fetch(width), true, pad: width)
++      rows = forward(ids, width == 1 ? 0 : MuseVerifierGraph::WIDTH_MODES.fetch(width), true, pad: width, parents: parents)
        @position = @pending.first
        rows
      end
@@ -599,14 +590,14 @@ index d4311a6..ff04f7c 100644
 +    # Moves the K/V of the last committed path now, before anything but a run
 +    # of the target reads them.
 +    def settle
-+      Compute.check(Compute.run_chain(@chain, @active.size-1, MuseVerifierGraph::COMMIT_MODE)) if @unsettled
++      Compute.check(Compute.run_chain(@chain, @active.size-1, MuseVerifierGraph::COMMIT_MODE, true)) if @unsettled
 +      @unsettled = false
 +    end
 +
      def plain(ids) = ids.map { |id| id.negative? ? @image_token : id }
  
      def ring_copy(position, count, to_ring)
-@@ -339,7 +394,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+@@ -361,7 +439,7 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
        end
      end
  
@@ -615,7 +606,7 @@ index d4311a6..ff04f7c 100644
        graph, _, arena = @active.first
        images = ids if ids.any?(&:negative?)
        ids = plain(ids) if images
-@@ -356,16 +411,34 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
+@@ -378,17 +456,38 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
          padding = (pad-ids.size)*@width*4
          arena[(graph.input+ids.size*@width)*4, padding] = "\0" * padding
        end
@@ -627,7 +618,9 @@ index d4311a6..ff04f7c 100644
 +          depth << (i.zero? ? @position : depth[parent]+1)
 +          seen << ((i.zero? ? 0 : seen[parent]) | 1 << i)
 +        end
-+        depths, ancestors = depth.pack('L<*'), seen.pack('L<*')
++        # Padding rows repeat the last one.
++        fill = pad-ids.size
++        depths, ancestors = [depth, seen].map { |rows| (rows + [rows.last]*fill).pack('L<*') }
 +      end
        @active.each do |g, _, a|
          next if !head && g == @active.last.first
@@ -642,33 +635,18 @@ index d4311a6..ff04f7c 100644
 +        history = g.write_penalty_history(a, @history, ids, parents)
          @history = history unless @pending
        end
--      Compute.check(Compute.run_chain(@chain, head ? @active.size : @active.size-1, mode))
+       # Prompt batches (mode 1) take long enough to wait for asleep.
+-      Compute.check(Compute.run_chain(@chain, head ? @active.size : @active.size-1, mode, mode != 1))
++      groups, poll = head ? @active.size : @active.size-1, mode != 1
 +      Compute.check(if @unsettled
 +                      Compute.run_target(@chain, @active.size, head ? 1 : 0, mode, MuseVerifierGraph::COMMIT_MODE, 0)
 +                    else
-+                      Compute.run_chain(@chain, head ? @active.size : @active.size-1, mode)
++                      Compute.run_chain(@chain, groups, mode, poll)
 +                    end)
 +      @unsettled = false
        @position += ids.size
        return unless head
        g, _, a = @active.last
-diff --git a/lib/citri/engine/museglimmer15/rx7900xtx/sampling.rb b/lib/citri/engine/museglimmer15/rx7900xtx/sampling.rb
-index e7a9306..62e7139 100644
---- a/lib/citri/engine/museglimmer15/rx7900xtx/sampling.rb
-+++ b/lib/citri/engine/museglimmer15/rx7900xtx/sampling.rb
-@@ -69,12 +69,6 @@ class Citri::Engine::MuseGlimmer15::RX7900XTX
-       probs.transform_values { |v| v/count }
-     end
- 
--    # Sampling.distribution for candidates in any order.
--    def self.nucleus(ids, logits, temp, top_p)
--      order = logits.each_index.sort_by { |i| -logits[i] }
--      distribution(ids.values_at(*order), logits.values_at(*order), temp, top_p)
--    end
--
-     def target(row)
-       ids, logits = row.unpack('L<e'*(row.bytesize/8)).each_slice(2).to_a.transpose
-       Sampling.distribution(ids,logits,@temperature,@top_p,@min_p)
 diff --git a/shaders/muse_commit_path.comp b/shaders/muse_commit_path.comp
 new file mode 100644
 index 0000000..223226c
@@ -746,23 +724,24 @@ index fea9f34..655e0ff 100644
          case 0: value=a[src]; break;
          case 1: value=b[src]; break;
 diff --git a/shaders/muse_prompt_attention.comp b/shaders/muse_prompt_attention.comp
-index f316871..4d662c7 100644
+index 6f40beb..36d9f76 100644
 --- a/shaders/muse_prompt_attention.comp
 +++ b/shaders/muse_prompt_attention.comp
-@@ -39,7 +39,10 @@ layout(binding=0,std430) readonly buffer HalfArena { float16_t halves[]; };
+@@ -44,7 +44,11 @@ layout(binding=0,std430) readonly buffer HalfArena { float16_t halves[]; };
  // sees in such a cache; batch: tokens whose keys are in the cache. Rows past
  // the batch repeat its last token, and their partials go unused.
  // noncausal: rows also see later positions (the DFlash2 drafter's block).
 -layout(push_constant) uniform Params { uint q,k,v,partial,pos,heads,kvheads,splits,split,ring,window,first,batch,noncausal; } p;
 +// depth, ancestors: verification rows may form a tree of alternatives. pos
 +// then gives consecutive cache slots, depth each row's own position, and
-+// ancestors the batch rows it sees, as bits; 0 for other batches.
++// ancestors the batch rows it sees, as bits. TREE is 0 for other batches.
++layout(constant_id=0) const uint TREE = 0;
 +layout(push_constant) uniform Params { uint q,k,v,partial,pos,heads,kvheads,splits,split,ring,window,first,batch,noncausal,depth,ancestors; } p;
  #define DIM 128
  #define KEYS 32
  #define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,U>
-@@ -53,7 +56,7 @@ layout(push_constant) uniform Params { uint q,k,v,partial,pos,heads,kvheads,spli
- shared uint staged[KEYS*KEY_STRIDE+DIM*VALUE_STRIDE];
+@@ -72,7 +76,7 @@ shared uint staged[KEYS*KEY_STRIDE+DIM*VALUE_STRIDE];
+ #endif
  shared float16_t layout_probe[256];
  
 -uint last, last_slot, last_ring_slot, wrap_base;
@@ -770,23 +749,43 @@ index f316871..4d662c7 100644
  uint position_of(uint slot) {
      if(p.ring==0) return slot;
      return slot<=last_ring_slot ? slot+wrap_base : slot+wrap_base-p.ring;
-@@ -61,6 +64,7 @@ uint position_of(uint slot) {
+@@ -80,6 +84,7 @@ uint position_of(uint slot) {
  bool visible(uint slot,uint pos) {
      if(slot>last_slot) return false;
      uint at=position_of(slot);
-+    if(p.ancestors!=0 && at>=tree_base) return ((tree_rows>>(at-tree_base))&1u)!=0;
++    if(TREE!=0 && at>=tree_base) return ((tree_rows>>(at-tree_base))&1u)!=0;
      if(at>pos) return p.noncausal!=0;
      return p.ring==0 || pos-at<p.window;
  }
-@@ -218,7 +222,10 @@ void main() {
+@@ -357,7 +362,9 @@ void main() {
  #endif
  
      // This lane's token, and its half of each 16-key tile.
 -    uint token_pos=w[p.pos+min(token0+column_token,p.batch-1)], half_row=lane/16;
 +    uint token_row=min(token0+column_token,p.batch-1), half_row=lane/16;
-+    uint token_pos=w[(p.ancestors!=0 ? p.depth : p.pos)+token_row];
-+    tree_base=w[p.pos];
-+    tree_rows=p.ancestors!=0 ? w[p.ancestors+token_row] : 0;
++    uint token_pos=w[(TREE!=0 ? p.depth : p.pos)+token_row];
++    if(TREE!=0) { tree_base=w[p.pos]; tree_rows=w[p.ancestors+token_row]; }
      float scale=inversesqrt(float(DIM));
      float mx=-1.0/0.0, sum=0;
      MAT(float,gl_MatrixUseAccumulator) acc[8];
+diff --git a/src/compute.c b/src/compute.c
+index 663ccd0..64e0563 100644
+--- a/src/compute.c
++++ b/src/compute.c
+@@ -1231,7 +1231,8 @@ int citri_run_draft(Compute *c, uint32_t inject_mode) {
+     return run_sequence(&c,1,steps,2,0);
+ }
+ 
+-// Prefix restoration is optional and belongs to the next target read. The
++// Prefix restoration (or moving an accepted path's K/V) is optional and
++// belongs to the next target read. The
+ // selected experts themselves are discovered entirely inside the FFN shaders.
+ int citri_run_target(Compute **groups, uint32_t count, int head, uint32_t mode, int restore, int checkpoint) {
+     if (count < 2 || restore < -1 || (restore > 13 && restore != 24)) return VK_ERROR_INITIALIZATION_FAILED;
+@@ -1240,5 +1241,5 @@ int citri_run_target(Compute **groups, uint32_t count, int head, uint32_t mode,
+     if (checkpoint) { steps[2*n] = trunk; steps[2*n+1] = 5; ++n; }
+     steps[2*n] = head ? count : trunk;
+     steps[2*n+1] = mode;
+-    return run_sequence(groups,count,steps,n+1,0);
++    return run_sequence(groups,count,steps,n+1,1);
+ }
